@@ -17,7 +17,7 @@ Jeux reconnus tout seuls : Wuthering Waves, The Seven Deadly Sins: Origin, Valor
 
 ## Installer
 
-1. Télécharge `PleinRegime-X.Y.exe` dans la [dernière version](https://github.com/BlondBrutal/plein-regime/releases/latest).
+1. Télécharge `PleinRegime-X.Y.exe` dans la [dernière version](https://github.com/zBlond/plein-regime/releases/latest).
 2. Range-le dans un dossier à lui, puis ouvre-le. Il n'y a pas d'installation.
 
 Windows peut afficher « Windows a protégé votre ordinateur », parce que l'appli n'a pas de certificat payant : choisis « Informations complémentaires », puis « Exécuter quand même ». Il demande ensuite les droits d'administrateur, nécessaires pour régler l'alimentation et les services.

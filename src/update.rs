@@ -16,7 +16,9 @@ use sha2::{Digest, Sha256};
 use crate::config::log;
 use crate::win;
 
-const DEPOT: &str = "https://github.com/BlondBrutal/plein-regime/releases";
+const DEPOT: &str = "https://github.com/zBlond/plein-regime/releases";
+/// Le même dépôt par son numéro, qui ne change pas si le compte ou le dépôt change de nom.
+const NUMERO: &str = "https://api.github.com/repositories/1510323360";
 const CLE: &str = "661e1e0af77933419db67dfe21c94bf1ad23adf3cc2996f037508d82a544de65";
 /// Suit le réglage « Mises à jour automatiques ».
 pub static ON: AtomicBool = AtomicBool::new(true);
@@ -97,9 +99,31 @@ pub fn chercher() -> Etat {
     e
 }
 
+/// Adresse actuelle du dépôt, demandée à GitHub par son numéro.
+fn demenage() -> Option<String> {
+    #[derive(Deserialize)]
+    struct Depot {
+        html_url: String,
+    }
+    #[cfg(feature = "demo")]
+    let numero = std::env::var("PR_NUMERO").unwrap_or(NUMERO.into());
+    #[cfg(not(feature = "demo"))]
+    let numero = NUMERO;
+    let d: Depot = serde_json::from_slice(&win::download(&numero, 200_000)?).ok()?;
+    let ok = d.html_url.starts_with("https://github.com/") || cfg!(feature = "demo");
+    ok.then(|| format!("{}/releases", d.html_url))
+}
+
 fn tenter() -> Result<Etat, Etat> {
-    let depot = depot();
-    let texte = win::download(&format!("{depot}/latest/download/version.txt"), 4096).ok_or(Etat::Injoignable)?;
+    let fiche = |d: &str| win::download(&format!("{d}/latest/download/version.txt"), 4096);
+    let mut depot = depot();
+    let texte = match fiche(&depot) {
+        Some(t) => t,
+        None => {
+            depot = demenage().filter(|d| *d != depot).ok_or(Etat::Injoignable)?;
+            fiche(&depot).ok_or(Etat::Injoignable)?
+        }
+    };
     let f = lire(&texte, CLE).ok_or(Etat::Refusee)?;
     let (v, moi) = (numero(&f.version).ok_or(Etat::Refusee)?, std::env::current_exe().map_err(|_| Etat::Injoignable)?);
     // Jamais de retour en arrière, même signé.
