@@ -91,11 +91,12 @@ fn depot() -> String {
 /// Cherche une version plus récente et la prépare. À faire hors d'une partie.
 pub fn chercher() -> Etat {
     let e = tenter().unwrap_or_else(|e| e);
-    match &e {
-        Etat::Prete(_, v) => log(&format!("mise à jour : la {v} est prête")),
-        Etat::Refusee => log("mise à jour : fichier refusé, signature ou empreinte fausse"),
-        _ => {}
-    }
+    log(&match &e {
+        Etat::Prete(_, v) => format!("mise à jour : la {v} est prête"),
+        Etat::AJour => "mise à jour : déjà la dernière version".into(),
+        Etat::Injoignable => "mise à jour : GitHub ne répond pas".into(),
+        Etat::Refusee => "mise à jour : fichier refusé, signature ou empreinte fausse".into(),
+    });
     e
 }
 

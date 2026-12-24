@@ -872,12 +872,9 @@ impl Fenetre {
         ui.add_space(GAP - 8.0);
     }
 
-    /// Une seule bande à la fois : le message d'abord, puis les conseils un par un.
+    /// Une seule bande à la fois : la nouvelle version d'abord, puis les conseils un par un.
     fn bandes(&mut self, ui: &mut Ui, conseils: bool) {
-        if let Some(m) = self.message.clone() {
-            if Self::bande(ui, ico::CHECK, &m, "", "OK").1 {
-                self.message = None;
-            }
+        if self.message.is_some() {
             return;
         }
         let recente = self.recente.lock().unwrap().clone();
@@ -3523,6 +3520,15 @@ impl eframe::App for Fenetre {
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             if bloque {
                 ui.disable();
+            }
+            // Un message répond à un clic : il reste sous les onglets, visible sur toutes les
+            // pages, même quand on a défilé.
+            if let Some(m) = self.message.clone() {
+                Frame::new().inner_margin(Margin { left: 24, right: 24, top: 0, bottom: 0 }).show(ui, |ui| {
+                    if Self::bande(ui, ico::CHECK, &m, "", "OK").1 {
+                        self.message = None;
+                    }
+                });
             }
             // La barre de défilement se tient à 6 points des encadrés, pas au bord de la fenêtre.
             let au_bord = std::mem::replace(&mut ui.spacing_mut().scroll.bar_outer_margin, 24.0 - 6.0 - 7.0);

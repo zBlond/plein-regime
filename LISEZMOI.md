@@ -1,4 +1,4 @@
-# Plein Régime 2.10
+# Plein Régime 2.10.1
 
 Optimise le PC pendant une partie, montre ce que le jeu utilise, dit ce qui l'a freiné, puis remet tout comme avant.
 
@@ -84,6 +84,8 @@ Le flou est celui de `SetWindowCompositionAttribute`, état 3, sans teinte (`set
 - **Mises à jour** : 8 secondes après l'ouverture, puis toutes les 12 heures, jamais pendant un boost. L'appli lit `version.txt` dans la dernière Release, vérifie sa signature Ed25519, télécharge le programme, vérifie sa taille, son empreinte SHA-256 et son numéro, puis le pose à côté d'elle. Rien ne s'ouvre sans un clic sur « Mettre à jour ». Une version plus ancienne est ignorée, même signée.
 - **Ancienne version** : rangée dans `Anciennes versions` à la première ouverture de la nouvelle, jamais supprimée.
 - **Clé de signature** : jamais dans le dépôt. Sans elle, une version publiée est refusée par l'appli.
+
+- **Messages** : une réponse à un clic reste sous les onglets, sur toutes les pages, même quand on a défilé.
 
 ### Publier une version
 
