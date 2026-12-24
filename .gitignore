@@ -1,0 +1,5 @@
+/target
+*.exe
+*.key
+version.txt
+compteur.bin

@@ -1,0 +1,886 @@
+//! Verre, relief, couleurs, polices et composants. Deux fonds : l'image du jeu, floue
+//! et pleine, ou un vrai verre à travers lequel on voit le Bureau.
+
+use std::f32::consts::{FRAC_PI_2, PI};
+use std::sync::Arc;
+
+use eframe::egui::*;
+use eframe::emath::GuiRounding;
+
+use crate::sound::{self, Sound};
+
+// ───────────────────────── Couleurs ─────────────────────────
+
+pub const BLANC: Color32 = Color32::from_rgb(0xF5, 0xF6, 0xF8);
+pub const NOIR: Color32 = Color32::from_rgb(0x12, 0x15, 0x1A);
+
+/// Blanc transparent, dosé à l'œil.
+pub fn blanc(a: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(a, a, a, a)
+}
+
+/// Texte secondaire.
+pub fn discret() -> Color32 {
+    blanc(190)
+}
+
+/// Texte secondaire posé sur un élément en relief, plus clair que la carte.
+fn pose() -> Color32 {
+    blanc(234)
+}
+
+pub fn alerte() -> Color32 {
+    Color32::from_rgb(0xFF, 0x8A, 0x7A)
+}
+
+fn lumiere(c: Color32) -> f32 {
+    let l = |v: u8| (v as f32 / 255.0).powf(2.2);
+    0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b())
+}
+
+/// Texte lisible posé sur l'accent.
+pub fn sur(c: Color32) -> Color32 {
+    if lumiere(c) > 0.24 { NOIR } else { BLANC }
+}
+
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)) as u8;
+    Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+// ───────────────────────── Polices ─────────────────────────
+
+// Six tailles de texte pour toute l'appli, pas une de plus.
+/// Précision, légende.
+pub const PETIT: f32 = 13.0;
+/// Texte courant, boutons.
+pub const TEXTE: f32 = 15.0;
+/// Titre d'une carte.
+pub const SECTION: f32 = 17.0;
+/// Titre d'une fenêtre, nombre secondaire.
+pub const MOYEN: f32 = 20.0;
+/// Nombre qu'on vient lire.
+pub const GROS: f32 = 26.0;
+/// Nom du jeu, nombre principal d'une carte.
+pub const GRAND: f32 = 36.0;
+
+pub fn corps(t: f32) -> FontId {
+    FontId::proportional(t)
+}
+pub fn moyen(t: f32) -> FontId {
+    FontId::new(t, FontFamily::Name("moyen".into()))
+}
+pub fn fort(t: f32) -> FontId {
+    FontId::new(t, FontFamily::Name("fort".into()))
+}
+pub fn gras(t: f32) -> FontId {
+    FontId::new(t, FontFamily::Name("gras".into()))
+}
+pub fn picto(t: f32) -> FontId {
+    FontId::new(t, FontFamily::Name("ico".into()))
+}
+
+/// Ce dont chaque composant a besoin pour se dessiner.
+#[derive(Clone, Copy)]
+pub struct Charte {
+    pub accent: Color32,
+    /// Fond du jeu, encore plus flou : la matière des cartes pleines.
+    pub givre: TextureId,
+    /// Reflet du haut des cartes de verre.
+    pub modele: TextureId,
+    pub ecran: Rect,
+    /// Fumée du verre, de 0 à 1, quand on voit à travers la fenêtre.
+    pub glace: Option<f32>,
+}
+
+/// Une vitre dessinée à cette image : là où l'on peut lire ce qu'il y a derrière.
+#[derive(Clone, Copy)]
+pub struct Vitre {
+    pub cadre: Rect,
+    /// Ce qu'on en voit : le reste est sorti de la page en défilant.
+    pub vue: Rect,
+    pub fumee: f32,
+}
+
+type Vitres = Arc<Vec<Vitre>>;
+
+impl Charte {
+    /// `fumees` : ce que demande chaque vitre, dans l'ordre où la page les dessine.
+    pub fn poser(self, ctx: &Context, fumees: Arc<Vec<f32>>) {
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("charte"), self);
+            d.insert_temp(Id::new("fumées"), fumees);
+            d.insert_temp(Id::new("vitres"), Vitres::default());
+        });
+    }
+}
+pub fn charte(ctx: &Context) -> Charte {
+    ctx.data(|d| d.get_temp(Id::new("charte"))).unwrap_or(Charte {
+        accent: Color32::WHITE,
+        givre: TextureId::default(),
+        modele: TextureId::default(),
+        ecran: Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)),
+        glace: None,
+    })
+}
+pub fn vitres(ctx: &Context) -> Vec<Vitre> {
+    ctx.data(|d| d.get_temp::<Vitres>(Id::new("vitres"))).map(|v| v.to_vec()).unwrap_or_default()
+}
+
+// Partagées avec le compteur en jeu, qui écrit sans egui.
+pub static ONEST_500: &[u8] = include_bytes!("../assets/onest-500.ttf");
+pub static ONEST_700: &[u8] = include_bytes!("../assets/onest-700.ttf");
+
+pub fn install(ctx: &Context) {
+    let mut f = FontDefinitions::empty();
+    let mut add = |family: FontFamily, name: &str, bytes: &'static [u8]| {
+        f.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
+        f.families.insert(family, vec![name.into()]);
+    };
+    add(FontFamily::Proportional, "o400", include_bytes!("../assets/onest-400.ttf"));
+    add(FontFamily::Name("moyen".into()), "o500", ONEST_500);
+    add(FontFamily::Name("fort".into()), "o600", include_bytes!("../assets/onest-600.ttf"));
+    add(FontFamily::Name("gras".into()), "o700", ONEST_700);
+    add(FontFamily::Name("ico".into()), "ico", include_bytes!("../assets/icones.ttf"));
+    f.families.insert(FontFamily::Monospace, vec!["o400".into()]);
+    ctx.set_fonts(f);
+    // Notre thème, quel que soit celui de Windows.
+    ctx.set_theme(Theme::Dark);
+    let mut v = Visuals::dark();
+    v.panel_fill = Color32::TRANSPARENT;
+    v.window_fill = NOIR;
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_stroke = Stroke::new(1.0_f32, blanc(40));
+    v.popup_shadow = Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(110) };
+    v.override_text_color = Some(BLANC);
+    // Une zone désactivée s'assombrit.
+    v.widgets.noninteractive.weak_bg_fill = NOIR;
+    ctx.set_visuals_of(Theme::Dark, v.clone());
+    ctx.set_visuals_of(Theme::Light, v);
+    // La taille du texte suit celle de la fenêtre : pas de zoom au clavier en plus.
+    ctx.options_mut(|o| {
+        o.zoom_with_keyboard = false;
+        // Un cran de molette avance autant que dans un navigateur.
+        o.line_scroll_speed = 90.0;
+    });
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.interaction.selectable_labels = false;
+        // Dès qu'une page dépasse, la barre se voit, même sans y toucher. Elle se loge
+        // dans la marge de droite : rien ne se décale quand elle apparaît.
+        s.spacing.scroll = style::ScrollStyle {
+            floating: true,
+            bar_width: 7.0,
+            floating_width: 7.0,
+            floating_allocated_width: 0.0,
+            bar_inner_margin: 2.0,
+            bar_outer_margin: 2.0,
+            handle_min_length: 48.0,
+            foreground_color: true,
+            dormant_background_opacity: 0.16,
+            active_background_opacity: 0.16,
+            interact_background_opacity: 0.24,
+            dormant_handle_opacity: 0.62,
+            active_handle_opacity: 0.78,
+            interact_handle_opacity: 1.0,
+            ..style::ScrollStyle::thin()
+        };
+    });
+}
+
+// ───────────────────────── Verre ─────────────────────────
+
+const R_CARTE: u8 = 18;
+
+/// Lumière la plus forte du modelé, tout en haut, et ombre la plus forte, tout en bas.
+const EBLOUI: f32 = 84.0;
+const NUIT: f32 = 92.0;
+
+/// Reflet du haut des cartes : blanc en haut, rien en bas.
+pub fn modele() -> ColorImage {
+    const H: usize = 32;
+    let pixels = (0..H).map(|y| modelage(y as f32 / (H - 1) as f32 - 1.0, 1.0));
+    ColorImage { size: [1, H], pixels: pixels.collect() }
+}
+
+/// Anneau de couleur qui suit le bord d'une forme arrondie. Chaque couche : sa distance
+/// au bord (dehors si positive) et son décalage vers le bas. La couleur dépend de la
+/// direction : c'est ce qui permet une lumière qui vient d'en haut.
+fn anneau(p: &Painter, r: Rect, rayon: f32, couches: &[(f32, f32)], couleur: impl Fn(Vec2, usize) -> Color32) {
+    const PAS: usize = 9;
+    let k = rayon.min(r.width() / 2.0).min(r.height() / 2.0);
+    let coins = [
+        (pos2(r.right() - k, r.top() + k), -FRAC_PI_2),
+        (pos2(r.right() - k, r.bottom() - k), 0.0),
+        (pos2(r.left() + k, r.bottom() - k), FRAC_PI_2),
+        (pos2(r.left() + k, r.top() + k), PI),
+    ];
+    let bord: Vec<(Pos2, Vec2)> =
+        coins.iter().flat_map(|&(c, a)| (0..=PAS).map(move |i| (c, Vec2::angled(a + FRAC_PI_2 * i as f32 / PAS as f32)))).collect();
+    let n = bord.len() as u32;
+    let mut m = Mesh::default();
+    for (i, &(d, dy)) in couches.iter().enumerate() {
+        for &(c, v) in &bord {
+            m.colored_vertex(c + v * (k + d).max(0.0) + vec2(0.0, dy), couleur(v, i));
+        }
+    }
+    for i in 0..couches.len() as u32 - 1 {
+        for j in 0..n {
+            let (a, b) = (i * n + j, i * n + (j + 1) % n);
+            m.add_triangle(a, b, a + n);
+            m.add_triangle(b, a + n, b + n);
+        }
+    }
+    p.add(m);
+}
+
+/// Ombre portée, seulement autour de la forme : ce qui est translucide n'est pas assombri
+/// par en dessous.
+fn ombre(p: &Painter, r: Rect, rayon: f32, flou: f32, bas: f32, force: f32) {
+    const N: usize = 7;
+    let couches: [(f32, f32); N] = std::array::from_fn(|i| {
+        let t = i as f32 / (N - 1) as f32;
+        (flou * t - 0.5, bas * t)
+    });
+    anneau(p, r, rayon, &couches, |v, i| {
+        let t = i as f32 / (N - 1) as f32;
+        let sens = 0.35 + 0.65 * ((v.y + 0.4) / 1.4).clamp(0.0, 1.0);
+        Color32::from_black_alpha((255.0 * force * sens * (1.0 - t).powi(2)) as u8)
+    });
+}
+
+/// Liseré de lumière au bord : blanc plus ou moins fort en haut, sur les côtés, en bas.
+fn lisere(p: &Painter, r: Rect, rayon: f32, [haut, cote, bas]: [f32; 3]) {
+    anneau(p, r, rayon, &[(0.1, 0.0), (-0.6, 0.0), (-1.2, 0.0), (-1.9, 0.0)], |v, i| {
+        let k = if v.y < 0.0 { cote + (haut - cote) * -v.y } else { cote + (bas - cote) * v.y };
+        blanc(if i == 0 || i == 3 { 0.0 } else { k } as u8)
+    });
+}
+
+/// Lumière à une hauteur donnée d'un élément en relief : -1 tout en haut, 1 tout en bas.
+fn modelage(y: f32, force: f32) -> Color32 {
+    if y < 0.0 {
+        blanc((EBLOUI * (-y).powf(1.6) * force) as u8)
+    } else {
+        Color32::from_black_alpha((NUIT * y.powf(1.4) * force) as u8)
+    }
+}
+
+/// Une couleur posée sur une autre.
+fn sur_fond(dessus: Color32, dessous: Color32) -> Color32 {
+    let reste = 1.0 - dessus.a() as f32 / 255.0;
+    let c = |a: u8, b: u8| (a as f32 + b as f32 * reste).round().min(255.0) as u8;
+    Color32::from_rgba_premultiplied(c(dessus.r(), dessous.r()), c(dessus.g(), dessous.g()), c(dessus.b(), dessous.b()), c(dessus.a(), dessous.a()))
+}
+
+/// Pastille d'une seule pièce, du bord vers le milieu. `couleur` dépend de la hauteur, de -1
+/// à 1. Un rectangle arrondi ordinaire superpose des triangles au milieu : translucide, il
+/// y laisse un trait.
+fn corps_rond(p: &Painter, r: Rect, couleur: impl Fn(f32) -> Color32) {
+    let k = r.height().min(r.width()) / 2.0;
+    let f = 0.5 / p.ctx().pixels_per_point();
+    let couches = [f, -f, -0.22 * k, -0.45 * k, -0.7 * k, -k];
+    anneau(p, r, k, &couches.map(|d| (d, 0.0)), |v, i| if i == 0 { Color32::TRANSPARENT } else { couleur(v.y * (k + couches[i]) / k) });
+}
+
+/// Pastille unie, sans relief.
+pub fn pilule(p: &Painter, r: Rect, c: Color32) {
+    if c.a() > 0 && r.is_positive() {
+        corps_rond(p, r, |_| c);
+    }
+}
+
+/// Matière commune à tout ce qui se clique : une ombre dessous, la couleur, la lumière d'en
+/// haut, puis un bord clair en haut et sombre en bas, comme une tranche. Rien n'est en
+/// creux. `haut` dit de combien l'élément ressort. Enfoncé, il descend d'un point, perd son
+/// ombre et la lumière s'inverse. Renvoie la place où il est dessiné.
+pub fn relief(p: &Painter, r: Rect, fond: Color32, haut: f32, presse: bool) -> Rect {
+    // Une surface translucide accroche moins la lumière qu'une surface pleine.
+    relief_doux(p, r, fond, haut, presse, 0.45 + 0.45 * fond.a() as f32 / 255.0)
+}
+
+/// Même matière, avec une lumière de force donnée.
+fn relief_doux(p: &Painter, r: Rect, fond: Color32, haut: f32, presse: bool, force: f32) -> Rect {
+    // Sur des points d'écran entiers, les bords droits restent nets.
+    let r = if presse { r.translate(vec2(0.0, 1.0)) } else { r }.round_to_pixels(p.ctx().pixels_per_point());
+    let rayon = r.height().min(r.width()) / 2.0;
+    let plein = fond.a() as f32 / 255.0;
+    if presse {
+        corps_rond(p, r, |y| sur_fond(modelage(-y, 0.75 * force), fond));
+        return r;
+    }
+    ombre(p, r, rayon, 2.6 * haut, haut, 0.24 + 0.20 * plein);
+    corps_rond(p, r, |y| sur_fond(modelage(y, force), fond));
+    anneau(p, r, rayon, &[(0.1, 0.0), (-0.6, 0.0), (-1.2, 0.0), (-1.9, 0.0)], |v, i| {
+        let (clair, sombre) = (40.0 + 78.0 * -v.y, 58.0 * v.y - 6.0);
+        match i {
+            0 | 3 => Color32::TRANSPARENT,
+            _ if v.y < 0.0 => blanc((clair * force) as u8),
+            _ if sombre > 0.0 => Color32::from_black_alpha((sombre * force) as u8),
+            _ => blanc(((40.0 - 380.0 * v.y).max(0.0) * force) as u8),
+        }
+    });
+    r
+}
+
+/// Blanc de la bille d'un interrupteur. Un peu en dessous du blanc pur : la lumière se voit.
+const IVOIRE: Color32 = Color32::from_rgb(0xEE, 0xF0, 0xF4);
+
+/// Verre teinté d'un élément choisi : la couleur vive, en partie. Sur les cartes sombres du
+/// thème transparent, 32 % suffisent. Sur une carte colorée il en faut plus, sinon l'élément
+/// choisi serait plus sombre que les autres et paraîtrait en creux. Une couleur très claire
+/// est dosée plus bas : le texte blanc garde un contraste de 5. Seule l'action principale a
+/// la couleur pleine.
+fn teinte(c: &Charte, h: f32) -> Color32 {
+    let mut k = if c.glace.is_some() { 0.32 } else { 0.50 };
+    let fond = |k: f32| mix(Color32::from_rgb(0x1D, 0x1E, 0x22), c.accent, k);
+    while k > 0.2 && lumiere(fond(k)) > 0.15 {
+        k -= 0.02;
+    }
+    fond(k + 0.05 * h)
+}
+
+/// Icône posée sur le verre teinté.
+fn sur_teinte(accent: Color32) -> Color32 {
+    mix(accent, Color32::WHITE, 0.50)
+}
+
+/// Élément qu'on choisit ou non. `t` va de 0, du verre simple, à 1, du verre teinté avec un
+/// bord fin de la couleur vive. `h` : survol.
+fn choix(p: &Painter, r: Rect, [t, h]: [f32; 2], haut: f32, presse: bool) -> Rect {
+    let ch = charte(p.ctx());
+    let accent = ch.accent;
+    let r = relief_doux(p, r, mix(mix(blanc(24), blanc(42), h), teinte(&ch, h), t), haut, presse, 0.49 + 0.09 * t);
+    if t > 0.0 {
+        let bord = |y: f32| mix(accent, Color32::WHITE, 0.22 * (-y).max(0.0)).gamma_multiply((0.66 + 0.10 * -y) * t);
+        anneau(p, r, r.height().min(r.width()) / 2.0, &[(0.1, 0.0), (-0.6, 0.0), (-1.2, 0.0), (-1.9, 0.0)], |v, i| if i == 0 || i == 3 { Color32::TRANSPARENT } else { bord(v.y) });
+    }
+    r
+}
+
+/// Voile posé sur l'image du jeu : sombre à gauche, sous le texte, et rien à droite.
+/// En courbe douce, pour qu'on ne voie pas où il s'arrête.
+pub fn ombre_lecture() -> ColorImage {
+    const W: usize = 256;
+    const H: usize = 48;
+    let doux = |a: f32, b: f32, x: f32| {
+        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let pixels = (0..W * H).map(|i| {
+        let (u, v) = ((i % W) as f32 / (W - 1) as f32, (i / W) as f32 / (H - 1) as f32);
+        let a = 1.0 - (1.0 - 0.88 * (1.0 - doux(0.22, 1.0, u))) * (1.0 - 0.30 * doux(0.45, 1.0, v) * (1.0 - u));
+        Color32::from_rgba_premultiplied((10.0 * a) as u8, (11.0 * a) as u8, (14.0 * a) as u8, (255.0 * a) as u8)
+    });
+    ColorImage { size: [W, H], pixels: pixels.collect() }
+}
+
+/// Teinte du verre fumé.
+const FUMEE: [f32; 3] = [13.0, 14.0, 18.0];
+/// Blanc ajouté par-dessus la fumée : la carte se détache même d'un fond noir.
+const VOILE: f32 = 14.0 / 255.0;
+/// Voile noir sur toute la fenêtre, sous les cartes.
+pub const TEINTE: f32 = 0.08;
+/// Lumière en haut d'une carte, et sa hauteur.
+const REFLET: f32 = 0.31;
+fn reflet(h: f32) -> f32 {
+    (h * 0.6).min(90.0)
+}
+
+/// Panneau d'une carte. À travers la fenêtre, une vraie vitre fumée ; sinon, la matière
+/// du fond du jeu, encore plus floue. Coût quasi nul.
+pub fn verre(p: &Painter, ctx: &Context, r: Rect, rayon: u8) {
+    let Some(defaut) = charte(ctx).glace else { return plein(p, ctx, r, rayon) };
+    // Chaque vitre fonce selon ce qu'elle a derrière elle, pas plus.
+    let (n, cible) = ctx.data_mut(|d| {
+        let n = d.get_temp_mut_or_default::<Vitres>(Id::new("vitres")).len();
+        (n, d.get_temp::<Arc<Vec<f32>>>(Id::new("fumées")).and_then(|f| f.get(n).copied()).unwrap_or(defaut))
+    });
+    let a = ctx.animate_value_with_time(Id::new(("fumée", n)), cible, 0.5);
+    let k = rayon as f32;
+    ombre(p, r, k, 20.0, 6.0, 0.34);
+    let c = FUMEE.map(|v| (v * a) as u8);
+    remplir(p, r, rayon, Color32::from_rgba_premultiplied(c[0], c[1], c[2], (255.0 * a) as u8));
+    vernis(p, ctx, r, rayon);
+    let vitre = Vitre { cadre: r, vue: r.intersect(p.clip_rect()), fumee: a };
+    ctx.data_mut(|d| Arc::make_mut(d.get_temp_mut_or_default::<Vitres>(Id::new("vitres"))).push(vitre));
+}
+
+/// Fond translucide aux coins ronds. Quand les coins font toute la hauteur, un rectangle
+/// arrondi ordinaire laisse un trait au milieu : c'est alors une pastille.
+fn remplir(p: &Painter, r: Rect, rayon: u8, c: Color32) {
+    if 2.0 * rayon as f32 > r.height() - 1.0 {
+        pilule(p, r, c);
+    } else {
+        p.rect_filled(r, CornerRadius::same(rayon), c);
+    }
+}
+
+/// Ce qui fait le verre, par-dessus sa fumée : un voile clair, la lumière du haut, et un bord
+/// qui l'attrape, plus en haut qu'en bas.
+fn vernis(p: &Painter, ctx: &Context, r: Rect, rayon: u8) {
+    remplir(p, r, rayon, blanc((255.0 * VOILE) as u8));
+    let haut = Rect::from_min_max(r.min, pos2(r.right(), r.top() + reflet(r.height())));
+    let coins = CornerRadius { nw: rayon, ne: rayon, sw: 0, se: 0 };
+    p.add(epaint::RectShape::filled(haut, coins, Color32::WHITE.gamma_multiply(REFLET)).with_texture(charte(ctx).modele, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0))));
+    lisere(p, r, rayon as f32, [150.0, 62.0, 40.0]);
+}
+
+/// Fumée qu'il faut devant une clarté donnée (0 à 255) pour qu'un texte se lise, jamais
+/// plus : devant un fond sombre le verre reste clair, devant une page blanche il fonce.
+pub fn fumee_pour(clarte: f32, mini: f32) -> f32 {
+    /// Clarté à ne pas dépasser sous un texte blanc.
+    const LISIBLE: f32 = 72.0;
+    let cible = (LISIBLE - 255.0 * VOILE) / (1.0 - VOILE);
+    let b = clarte * (1.0 - TEINTE);
+    ((b - cible) / (b - FUMEE[1]).max(1.0)).clamp(mini, 0.90)
+}
+
+/// Le contraire de `verre` : la clarté qu'il y avait derrière, d'après celle qu'on lit à
+/// l'écran, à `y` du haut d'une vitre haute de `h`.
+pub fn derriere(lu: f32, fumee: f32, y: f32, h: f32) -> f32 {
+    let lumiere = REFLET * EBLOUI / 255.0 * (1.0 - y / reflet(h)).max(0.0).powf(1.6);
+    let sous = |v: f32, blanc: f32| (v - 255.0 * blanc) / (1.0 - blanc);
+    let v = sous(sous(lu, lumiere), VOILE) - FUMEE[1] * fumee;
+    (v / (1.0 - fumee) / (1.0 - TEINTE)).clamp(0.0, 255.0)
+}
+
+/// Panneau opaque : le fond du jeu redessiné, encore plus flou, un voile et un liseré.
+pub fn plein(p: &Painter, ctx: &Context, r: Rect, rayon: u8) {
+    let c = charte(ctx);
+    let e = c.ecran;
+    let uv = Rect::from_min_max(
+        pos2((r.left() - e.left()) / e.width(), (r.top() - e.top()) / e.height()),
+        pos2((r.right() - e.left()) / e.width(), (r.bottom() - e.top()) / e.height()),
+    );
+    let cr = CornerRadius::same(rayon);
+    ombre(p, r, rayon as f32, 20.0, 6.0, 0.30);
+    p.add(epaint::RectShape::filled(r, cr, Color32::WHITE).with_texture(c.givre, uv));
+    p.rect(r, cr, blanc(13), Stroke::new(1.0_f32, blanc(32)), StrokeKind::Inside);
+}
+
+/// Marges d'une carte : sur les côtés et en bas, puis au-dessus de la ligne de titre.
+pub const MARGE: f32 = 16.0;
+pub const HAUT: f32 = 10.0;
+
+/// Carte à une place précise. Elle ne réagit pas à la souris.
+pub fn carte<R>(ui: &mut Ui, r: Rect, contenu: impl FnOnce(&mut Ui) -> R) -> R {
+    poser_carte(ui, r, R_CARTE, contenu)
+}
+
+/// La mini-fenêtre est une carte à elle seule, jusqu'aux bords. Ses coins sont ceux que
+/// Windows 11 donne à toutes les fenêtres : il coupe ce qui dépasse.
+pub fn plaque<R>(ui: &mut Ui, contenu: impl FnOnce(&mut Ui) -> R) -> R {
+    const COIN_WINDOWS: u8 = 8;
+    poser_carte(ui, ui.max_rect(), COIN_WINDOWS, contenu)
+}
+
+fn poser_carte<R>(ui: &mut Ui, r: Rect, rayon: u8, contenu: impl FnOnce(&mut Ui) -> R) -> R {
+    verre(ui.painter(), ui.ctx(), r, rayon);
+    let dedans = Rect::from_min_max(r.min + vec2(MARGE, HAUT), r.max - Vec2::splat(MARGE));
+    let mut c = ui.new_child(UiBuilder::new().max_rect(dedans).layout(Layout::top_down(Align::Min)));
+    c.set_clip_rect(c.clip_rect().intersect(r));
+    contenu(&mut c)
+}
+
+/// Fenêtre posée sur la page. À travers le thème transparent, un verre dépoli : la page se
+/// devine dessous, floue et assombrie, sans gêner la lecture. Sinon, un panneau plein.
+pub fn fenetre<R>(ui: &mut Ui, r: Rect, contenu: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = ui.painter();
+    if charte(ui.ctx()).glace.is_some() && crate::flou::possible() {
+        const FUMEE_FENETRE: f32 = 0.32;
+        let cr = CornerRadius::same(R_CARTE);
+        ombre(p, r, R_CARTE as f32, 28.0, 10.0, 0.46);
+        crate::flou::vitre(p, r, R_CARTE as f32, p.opacity());
+        let c = FUMEE.map(|v| (v * FUMEE_FENETRE) as u8);
+        p.rect_filled(r, cr, Color32::from_rgba_premultiplied(c[0], c[1], c[2], (255.0 * FUMEE_FENETRE) as u8));
+        vernis(p, ui.ctx(), r, R_CARTE);
+    } else {
+        plein(p, ui.ctx(), r, R_CARTE);
+    }
+    let mut c = ui.new_child(UiBuilder::new().max_rect(r.shrink(24.0)).layout(Layout::top_down(Align::Min)));
+    c.set_clip_rect(c.clip_rect().intersect(r));
+    contenu(&mut c)
+}
+
+/// Pose une icône à gauche de `x`, centrée sur `y`. On centre le dessin et non sa
+/// ligne de texte : les arrondis de la police changent avec la taille de la fenêtre.
+pub fn icone(p: &Painter, x: f32, y: f32, ico: &str, taille: f32, c: Color32) {
+    let g = p.layout_no_wrap(ico.into(), picto(taille), c);
+    p.galley(pos2(x, y - g.mesh_bounds.center().y), g, c);
+}
+
+/// La même, dans une ligne : elle prend sa place comme un mot.
+pub fn symbole(ui: &mut Ui, ico: &str, taille: f32, c: Color32) {
+    let z = ui.painter().layout_no_wrap(ico.into(), picto(taille), c).size();
+    let (r, _) = ui.allocate_exact_size(z, Sense::hover());
+    icone(ui.painter(), r.left(), r.center().y, ico, taille, c);
+}
+
+/// Écrit un mot centré sur `y` par la hauteur de ses capitales.
+fn mot(p: &Painter, x: f32, y: f32, g: std::sync::Arc<Galley>, f: FontId, c: Color32) {
+    let milieu = p.layout_no_wrap("H".into(), f, c).mesh_bounds.center().y;
+    p.galley_with_override_text_color(pos2(x, y - milieu), g, c);
+}
+
+pub fn texte(ui: &mut Ui, s: &str, f: FontId, c: Color32) -> Response {
+    ui.add(Label::new(RichText::new(s).font(f).color(c)).wrap())
+}
+
+/// Hauteur de la ligne de titre. La même partout : d'une carte à l'autre, les titres sont
+/// alignés, et les boutons à droite aussi.
+pub const TITRE_H: f32 = 32.0;
+
+/// Le titre seul. Une icône devant chaque titre n'apprend rien et charge la page.
+pub fn titre_carte(ui: &mut Ui, s: &str) {
+    entete(ui, s, |_| ());
+}
+
+/// Ligne de titre avec un élément à droite : le titre se raccourcit au besoin.
+pub fn entete<R>(ui: &mut Ui, s: &str, droite: impl FnOnce(&mut Ui) -> R) -> R {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), TITRE_H), Sense::hover());
+    // Un bouton arrondi va un peu plus près du bord que le texte : à l'œil, ils s'alignent.
+    let large = Rect::from_min_max(r.min, pos2(r.right() + 4.0, r.bottom()));
+    let mut d = ui.new_child(UiBuilder::new().max_rect(large).layout(Layout::right_to_left(Align::Center)));
+    let out = droite(&mut d);
+    let fin = if d.min_rect().width() > 1.0 { d.min_rect().left() - 12.0 } else { r.right() };
+    let g = Rect::from_min_max(r.min, pos2(fin.max(r.left() + 60.0), r.bottom()));
+    let mut a = ui.new_child(UiBuilder::new().max_rect(g).layout(Layout::left_to_right(Align::Center)));
+    a.add(Label::new(RichText::new(s).font(fort(SECTION)).color(BLANC)).truncate());
+    out
+}
+
+/// Animation seulement au premier plan : l'appli doit rester légère.
+pub fn duree(ctx: &Context, t: f32) -> f32 {
+    if ctx.input(|i| i.focused) { t } else { 0.0 }
+}
+
+/// Fondu court à l'ouverture d'une page. Rien ne glisse.
+pub fn fondu(ctx: &Context, depuis: f64) -> f32 {
+    let t = ((ctx.input(|i| i.time) - depuis) as f32 / 0.14).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    t
+}
+
+// ───────────────────────── Boutons ─────────────────────────
+
+fn survol(ui: &Ui, r: &Response) -> f32 {
+    ui.ctx().animate_bool_with_time(r.id.with("survol"), r.hovered() || r.has_focus(), 0.12)
+}
+
+fn focus(ui: &Ui, r: &Response, rayon: u8) {
+    if r.has_focus() {
+        ui.painter().rect_stroke(r.rect.expand(2.5), CornerRadius::same(rayon.saturating_add(2)), Stroke::new(1.5_f32, BLANC), StrokeKind::Outside);
+    }
+}
+
+fn main_sur(r: Response, actif: bool) -> Response {
+    if actif { r.on_hover_cursor(CursorIcon::PointingHand) } else { r }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Genre {
+    Plein,
+    Verre,
+    /// Posé sur l'image du jeu : ardoise, assez foncé devant un ciel clair, assez clair
+    /// devant une ombre, avec un liseré tout autour. En bas aussi : sinon, sur une image
+    /// sombre, on ne voit pas où il s'arrête.
+    Fume,
+}
+
+const ARDOISE: Color32 = Color32::from_rgba_premultiplied(44, 46, 52, 190);
+const ARDOISE_VIVE: Color32 = Color32::from_rgba_premultiplied(60, 62, 69, 204);
+const LISERE_FUME: [f32; 3] = [0.0, 48.0, 86.0];
+
+/// Bouton arrondi avec icône facultative, en léger relief : la lumière vient d'en haut.
+/// Au survol il s'éclaire un peu ; au clic il s'enfonce d'un pixel et perd son ombre.
+pub fn bouton(ui: &mut Ui, ico: &str, libelle: &str, genre: Genre, haut: f32, actif: bool) -> Response {
+    let taille = if haut < 30.0 { PETIT } else { TEXTE };
+    let g = ui.painter().layout_no_wrap(libelle.into(), fort(taille), Color32::PLACEHOLDER);
+    let gi = (!ico.is_empty()).then(|| ui.painter().layout_no_wrap(ico.into(), picto(taille + 2.0), Color32::PLACEHOLDER));
+    let gap = if libelle.is_empty() || gi.is_none() { 0.0 } else { 8.0 };
+    let w_ico = gi.as_ref().map_or(0.0, |x| x.size().x);
+    let interieur = g.size().x + gap + w_ico;
+    let w = if libelle.is_empty() { haut } else { interieur + haut * 0.8 };
+    let (rect, r) = ui.allocate_exact_size(vec2(w, haut), if actif { Sense::click() } else { Sense::hover() });
+    let h = if actif { survol(ui, &r) } else { 0.0 };
+    let presse = actif && r.is_pointer_button_down_on();
+    let k = haut / 2.0;
+    let accent = charte(ui.ctx()).accent;
+    let p = ui.painter();
+    let (fond, c) = match genre {
+        Genre::Plein if actif => (mix(accent, Color32::WHITE, h * 0.10), sur(accent)),
+        Genre::Fume => (mix(ARDOISE, ARDOISE_VIVE, h), if actif { BLANC } else { blanc(186) }),
+        _ => (mix(blanc(24), blanc(42), h), if actif { BLANC } else { discret() }),
+    };
+    let rc = if actif { relief(p, rect, fond, 3.5, presse) } else { plat(p, rect, fond) };
+    if genre == Genre::Fume {
+        lisere(p, rc, k, LISERE_FUME);
+    }
+    let mut x = rc.center().x - interieur / 2.0;
+    if gi.is_some() {
+        icone(p, x, rc.center().y, ico, taille + 2.0, c);
+        x += w_ico + gap;
+    }
+    mot(p, x, rc.center().y, g, fort(taille), c);
+    focus(ui, &r, k as u8);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, actif, libelle));
+    if r.clicked() {
+        sound::play(Sound::Click);
+    }
+    main_sur(r, actif)
+}
+
+/// Ce qui ne se clique pas en ce moment : la même forme, sans relief.
+fn plat(p: &Painter, r: Rect, fond: Color32) -> Rect {
+    let r = r.round_to_pixels(p.ctx().pixels_per_point());
+    pilule(p, r, fond);
+    lisere(p, r, r.height() / 2.0, [26.0, 26.0, 26.0]);
+    r
+}
+
+/// Bouton rond avec une seule icône et une bulle d'aide.
+pub fn rond(ui: &mut Ui, ico: &str, aide: &str, genre: Genre) -> Response {
+    let r = bouton(ui, ico, "", genre, 34.0, true);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, aide));
+    bulle(r, aide)
+}
+
+/// Choix en segments. Renvoie l'indice cliqué.
+pub fn segments(ui: &mut Ui, id: &str, choix: &[(&str, String)], actuel: usize, haut: f32) -> Option<usize> {
+    let gal: Vec<_> = choix
+        .iter()
+        .map(|(i, c)| {
+            (
+                (!i.is_empty()).then(|| ui.painter().layout_no_wrap(i.to_string(), picto(16.0), Color32::PLACEHOLDER)),
+                ui.painter().layout_no_wrap(c.clone(), fort(TEXTE), Color32::PLACEHOLDER),
+            )
+        })
+        .collect();
+    // Une icône seule n'a pas d'espace après elle.
+    let large = |(i, g): &(Option<Arc<Galley>>, Arc<Galley>)| match i {
+        Some(i) if g.size().x < 1.0 => i.size().x,
+        Some(i) => i.size().x + 7.0 + g.size().x,
+        None => g.size().x,
+    };
+    let larg: Vec<f32> = gal.iter().map(|x| large(x) + 30.0).collect();
+    let (rect, _) = ui.allocate_exact_size(vec2(larg.iter().sum::<f32>() + 8.0, haut), Sense::hover());
+    // Une barre de verre en relief, sur laquelle glisse le choix, un cran plus haut.
+    relief(ui.painter(), rect, blanc(24), 3.0, false);
+    let mut xs = vec![rect.left() + 4.0];
+    larg.iter().for_each(|w| xs.push(xs.last().unwrap() + w));
+    let a = actuel.min(choix.len() - 1);
+    let k = ui.id().with(id);
+    let x0 = ui.ctx().animate_value_with_time(k.with("x"), xs[a] - rect.left(), 0.18) + rect.left();
+    let w0 = ui.ctx().animate_value_with_time(k.with("w"), larg[a], 0.18);
+    let ph = haut - 8.0;
+    let choisi = Rect::from_min_size(pos2(x0, rect.top() + 4.0), vec2(w0, ph));
+    let accent = charte(ui.ctx()).accent;
+    self::choix(ui.painter(), choisi, [1.0, 0.0], 2.5, false);
+    let mut out = None;
+    for (i, (gi, g)) in gal.into_iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(xs[i], rect.top() + 4.0), vec2(larg[i], ph));
+        let r = ui.interact(cell, k.with(i), Sense::click());
+        let sel = ui.ctx().animate_bool_with_time(k.with(("s", i)), i == a, 0.16);
+        let h = survol(ui, &r);
+        pilule(ui.painter(), cell, blanc((20.0 * h * (1.0 - sel)) as u8));
+        let c = mix(mix(pose(), BLANC, h), BLANC, sel);
+        let mut x = cell.center().x - (larg[i] - 30.0) / 2.0;
+        if let Some(gi) = gi {
+            icone(ui.painter(), x, cell.center().y, choix[i].0, 16.0, mix(c, sur_teinte(accent), sel));
+            x += gi.size().x + 7.0;
+        }
+        mot(ui.painter(), x, cell.center().y, g, fort(TEXTE), c);
+        focus(ui, &r, (ph / 2.0) as u8);
+        r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, i == a, &choix[i].1));
+        if main_sur(r, true).clicked() && i != a {
+            sound::play(Sound::Click);
+            out = Some(i);
+        }
+    }
+    out
+}
+
+/// Aide au survol, pour ce qui se passe d'explication à l'écran.
+pub fn bulle(r: Response, s: &str) -> Response {
+    if s.is_empty() { r } else { r.on_hover_text(RichText::new(s).font(moyen(PETIT))) }
+}
+
+/// Une ligne à interrupteur. Seul le titre s'affiche ; le reste ne vient que s'il sert.
+#[derive(Clone, Copy, Default)]
+pub struct Ligne<'a> {
+    pub titre: &'a str,
+    /// Explication, au survol.
+    pub aide: &'a str,
+    /// Sous le titre : ce qu'il faut savoir avant de cliquer.
+    pub note: &'a str,
+    /// Valeur, à droite.
+    pub valeur: &'a str,
+    /// Grisée : ne peut pas servir ici. `note` dit pourquoi.
+    pub hors: bool,
+}
+
+/// Interrupteur sur toute la largeur. Vrai s'il vient d'être changé.
+pub fn interrupteur(ui: &mut Ui, on: &mut bool, l: Ligne) -> bool {
+    let actif = !l.hors;
+    let deux = !l.note.is_empty();
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), if deux { 50.0 } else { 40.0 }), if actif { Sense::click() } else { Sense::hover() });
+    let vu = *on && actif;
+    let t = ui.ctx().animate_bool_with_time(r.id.with("on"), vu, 0.18);
+    let accent = charte(ui.ctx()).accent;
+    let p = ui.painter();
+    let piste = Rect::from_min_size(pos2(rect.left(), rect.center().y - 11.0), vec2(40.0, 22.0));
+    let bille = Rect::from_center_size(pos2(piste.left() + 11.0 + 18.0 * t, piste.center().y), Vec2::splat(18.0));
+    if actif {
+        let h = survol(ui, &r);
+        relief(p, piste, mix(mix(blanc(36), blanc(52), h), mix(accent, Color32::WHITE, h * 0.10), t), 2.5, false);
+        relief(p, bille, IVOIRE, 2.0, false);
+    } else {
+        plat(p, piste, blanc(16));
+        pilule(p, bille.shrink(1.0), blanc(96));
+    }
+    let x = piste.right() + 14.0;
+    let v = p.text(rect.right_center(), Align2::RIGHT_CENTER, l.valeur, corps(PETIT), discret());
+    let large = if l.valeur.is_empty() { rect.right() } else { v.left() - 12.0 } - x;
+    let ligne = |s: &str, f: FontId, dy: f32, c: Color32| {
+        let mut job = text::LayoutJob::simple_singleline(s.into(), f, c);
+        job.wrap = text::TextWrapping::truncate_at_width(large);
+        let g = p.layout_job(job);
+        p.galley(pos2(x, rect.center().y + dy - g.size().y / 2.0), g, c);
+    };
+    ligne(l.titre, moyen(TEXTE), if deux { -10.0 } else { 0.0 }, if actif { BLANC } else { discret() });
+    if deux {
+        ligne(l.note, corps(PETIT), 10.0, discret());
+    }
+    focus(ui, &r, 11);
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, actif, vu, l.titre));
+    let clic = bulle(main_sur(r, actif), l.aide).clicked() && actif;
+    if clic {
+        *on = !*on;
+        sound::play(Sound::Toggle);
+    }
+    clic
+}
+
+/// Les trois boutons d'une fenêtre, dans la même matière que les onglets. Renvoie celui qui
+/// est cliqué : 0 réduire, 1 agrandir, 2 fermer.
+pub fn boutons_fenetre(ui: &mut Ui, agrandie: bool) -> Option<usize> {
+    use crate::ico;
+    use crate::langue::mot;
+    const L: f32 = 36.0;
+    const H: f32 = 34.0;
+    let (r, _) = ui.allocate_exact_size(vec2(3.0 * L + 6.0, H), Sense::hover());
+    let b = relief(ui.painter(), r, blanc(24), 3.0, false);
+    let mut out = None;
+    let agrandir = if agrandie { (ico::COPY, mot("Reprendre sa taille", "Restore")) } else { (ico::SQUARE, mot("Agrandir", "Maximize")) };
+    for (i, (signe, nom)) in [(ico::MINUS, mot("Réduire", "Minimize")), agrandir, (ico::X, mot("Fermer", "Close"))].into_iter().enumerate() {
+        let c = Rect::from_min_size(pos2(b.left() + 3.0 + L * i as f32, b.top() + 3.0), vec2(L, H - 6.0));
+        let x = ui.interact(c, ui.id().with(("fenêtre", i)), Sense::click());
+        let h = survol(ui, &x);
+        let p = ui.painter();
+        // Fermer vire au rouge, comme partout dans Windows.
+        pilule(p, c, if i == 2 { Color32::from_rgb(0xE5, 0x48, 0x4D).gamma_multiply(h) } else { blanc((34.0 * h) as u8) });
+        let t = if i == 1 { 13.0 } else { 16.0 };
+        let g = p.layout_no_wrap(signe.into(), picto(t), BLANC);
+        icone(p, c.center().x - g.size().x / 2.0, c.center().y, signe, t, mix(pose(), BLANC, h));
+        focus(ui, &x, 14);
+        x.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, nom));
+        if main_sur(x, true).clicked() {
+            out = Some(i);
+        }
+    }
+    out
+}
+
+/// Choix qu'on garde ou non, dans une série : verre teinté avec une coche s'il est gardé.
+pub fn etiquette(ui: &mut Ui, nom: &str, precision: &str, on: bool) -> bool {
+    const H: f32 = 32.0;
+    let g = ui.painter().layout_no_wrap(nom.into(), fort(TEXTE), Color32::PLACEHOLDER);
+    let d = ui.painter().layout_no_wrap(precision.into(), corps(TEXTE), Color32::PLACEHOLDER);
+    let plus = if precision.is_empty() { 0.0 } else { d.size().x + 7.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(g.size().x + plus + 46.0, H), Sense::hover());
+    let r = ui.interact(rect, ui.id().with(("étiquette", nom)), Sense::click());
+    let h = survol(ui, &r);
+    let t = ui.ctx().animate_bool_with_time(r.id.with("on"), on, 0.18);
+    let p = ui.painter();
+    let accent = charte(ui.ctx()).accent;
+    let b = choix(p, rect, [t, h], 2.5, r.is_pointer_button_down_on());
+    icone(p, b.left() + 12.0, b.center().y, if on { crate::ico::CHECK } else { crate::ico::PLUS }, 14.0, mix(BLANC, sur_teinte(accent), t));
+    let x = b.left() + 32.0;
+    let l = g.size().x;
+    mot(p, x, b.center().y, g, fort(TEXTE), BLANC);
+    mot(p, x + l + 7.0, b.center().y, d, corps(TEXTE), pose());
+    focus(ui, &r, 16);
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, nom));
+    let clic = main_sur(r, true).clicked();
+    if clic {
+        sound::play(Sound::Toggle);
+    }
+    clic
+}
+
+/// Couleur à choisir : une petite bille. Celle qui est choisie a un anneau.
+pub fn bille(ui: &mut Ui, c: Color32, ico: &str, choisie: bool, nom: &str) -> bool {
+    let (r, x) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    let h = survol(ui, &x);
+    let p = ui.painter();
+    let b = relief(p, Rect::from_center_size(r.center(), Vec2::splat(23.0)), mix(c, Color32::WHITE, 0.14 * h), 2.5, x.is_pointer_button_down_on());
+    if !ico.is_empty() {
+        p.text(b.center(), Align2::CENTER_CENTER, ico, picto(13.0), sur(c));
+    }
+    if choisie {
+        p.circle_stroke(r.center(), 15.0, Stroke::new(2.0_f32, BLANC));
+    }
+    focus(ui, &x, 17);
+    x.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, choisie, nom));
+    let clic = main_sur(x, true).on_hover_text(RichText::new(nom).font(moyen(PETIT))).clicked();
+    if clic {
+        sound::play(Sound::Click);
+    }
+    clic
+}
+
+/// Ligne à choisir dans une liste : un nom, et une précision à droite.
+pub fn choix_ligne(ui: &mut Ui, nom: &str, precision: &str) -> bool {
+    let (r, x) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    let h = survol(ui, &x);
+    let p = ui.painter();
+    let b = relief(p, r.shrink2(vec2(4.0, 1.0)), mix(blanc(24), blanc(42), h), 2.5, x.is_pointer_button_down_on());
+    p.text(b.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, nom, fort(TEXTE), BLANC);
+    p.text(b.right_center() - vec2(18.0, 0.0), Align2::RIGHT_CENTER, precision, corps(PETIT), pose());
+    focus(ui, &x, 20);
+    x.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, nom));
+    main_sur(x, true).clicked()
+}
+
+/// Appli ouverte. Croix : elle sera fermée. Plus : un clic l'ajoute. Coche : elle reste.
+pub fn pastille(ui: &mut Ui, id: &str, nom: &str, info: &str, ferme: bool, actif: bool) -> bool {
+    const H: f32 = 28.0;
+    let a = ui.painter().layout_no_wrap(nom.into(), moyen(PETIT), Color32::PLACEHOLDER);
+    let b = ui.painter().layout_no_wrap(info.into(), corps(PETIT), Color32::PLACEHOLDER);
+    let (rect, _) = ui.allocate_exact_size(vec2(a.size().x + b.size().x + if info.is_empty() { 37.0 } else { 43.0 }, H), Sense::hover());
+    let r = ui.interact(rect, ui.id().with(("pastille", id)), if actif { Sense::click() } else { Sense::hover() });
+    let h = if actif { survol(ui, &r) } else { 0.0 };
+    let t = ui.ctx().animate_bool_with_time(r.id.with("on"), ferme, 0.18);
+    let p = ui.painter();
+    let k = H / 2.0;
+    let accent = charte(ui.ctx()).accent;
+    let rect = if actif { choix(p, rect, [t, h], 2.5, r.is_pointer_button_down_on()) } else { plat(p, rect, blanc(12)) };
+    let c = if actif { pose() } else { discret() };
+    let y = rect.center().y;
+    let signe = if ferme { crate::ico::X } else if actif { crate::ico::PLUS } else { crate::ico::CHECK };
+    icone(p, rect.left() + 9.0, y, signe, 12.0, mix(c, sur_teinte(accent), t));
+    let aw = a.size().x;
+    mot(p, rect.left() + 25.0, y, a, moyen(PETIT), BLANC);
+    mot(p, rect.left() + 31.0 + aw, y, b, corps(PETIT), c);
+    focus(ui, &r, k as u8);
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, actif, ferme, nom));
+    let clic = main_sur(r, actif).clicked() && actif;
+    if clic {
+        sound::play(Sound::Toggle);
+    }
+    clic
+}

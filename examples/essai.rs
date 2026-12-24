@@ -1,0 +1,190 @@
+//! Essai complet sous console : applique, vérifie, rétablit, compare.
+use pleinregime::{apps, art, config::Config, engine::*, fps, games, history, images, laptop, limits, metrics, ram, tidy, trace, upscale, win};
+use std::time::{Duration, Instant};
+
+fn reg(path: &str, name: &str) -> String {
+    use winreg::{enums::*, RegKey};
+    match RegKey::predef(HKEY_CURRENT_USER).open_subkey(path).and_then(|k| k.get_raw_value(name)) {
+        Ok(v) => format!("{:?}", v),
+        Err(_) => "absent".into(),
+    }
+}
+
+fn photo() -> Vec<String> {
+    let mut v = vec![format!("plan {:?}", win::active_power_plan()), format!("anim {}", win::animations_enabled())];
+    for (p, n) in [
+        ("Software\\Microsoft\\GameBar", "AutoGameModeEnabled"),
+        ("Software\\Microsoft\\GameBar", "AllowAutoGameMode"),
+        ("System\\GameConfigStore", "GameDVR_Enabled"),
+        ("Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR", "AppCaptureEnabled"),
+        ("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "EnableTransparency"),
+        ("Software\\Microsoft\\DirectX\\UserGpuPreferences", "C:\\jeux\\test\\jeu.exe"),
+        ("Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications", "ToastEnabled"),
+    ] {
+        v.push(format!("{n} = {}", reg(p, n)));
+    }
+    v
+}
+
+fn attendre(e: &Engine, p: Phase, s: u64) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(s) {
+        if e.phase() == p {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn main() {
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    if arg == "detecter" {
+        for g in games::detect() {
+            println!("{:<34} trouvé={} protégé={} cible={} {} proc={:?} exe={:?} image={} logo={}", g.name, g.found(), g.protected, g.target, g.args, g.processes, g.main_exes, g.hero, g.icon);
+        }
+        println!("mode {:?} / {} modes / diag {:?}", win::current_mode(), win::all_modes().len(), diagnose());
+        println!("mémoire {:?}", win::memory());
+        return;
+    }
+    if arg == "calculs" {
+        println!("images: {:?}", fps::self_check());
+        println!("moteurs: {} dates: {} présence: {} cadrage: {}", metrics::self_check(), history::self_check(), self_check(), images::self_check());
+        println!(
+            "frein: {} portable: {} allégé: {} images en plus: {} barrettes: {} illustrations: {} échange: {}",
+            limits::self_check(), laptop::self_check(), tidy::self_check(), upscale::self_check(), ram::self_check(),
+            art::self_check(), win::page_file_check()
+        );
+        println!("saccades: {} déroulé: {} mise à jour: {}", fps::hitch_check(), trace::self_check(), pleinregime::update::self_check());
+        println!("pc: {:?} portable {} geste {:?} pages lues {:?}", laptop::model(), win::is_laptop(), laptop::tip(), win::pages_read());
+        println!("carte: {:?} écrans: {}", metrics::card(), win::screen_count());
+        println!("images par seconde: {:?}", fps::Fps::start(vec![1]).map(|f| f.score()));
+        let mut p = metrics::Probe::new(&metrics::card());
+        std::thread::sleep(Duration::from_secs(1));
+        let s = p.sample(&["jeu.exe".into()], &apps::catalog(&[]));
+        println!("mem {:?} cpu {:?} gpu {:?} temp {:?}", s.parts_mem, s.parts_cpu, s.parts_gpu, s.heat);
+        println!("jeu en demande {} plus lourds {:?} barrettes {}", s.wanted, s.heaviest, ram::describe());
+        println!("programmes {} fenêtres {:?}", win::usage().len(), win::windowed_programs());
+        println!("écran principal seul: {} retour: {}", win::main_screen_only(), win::restore_screens());
+        return;
+    }
+    if arg == "compteur" {
+        // Le compteur avec toutes ses mesures : bleu, vert, rouge, opacité dans compteur.bin.
+        use pleinregime::overlay::{picture, Measure, Reading, Shown};
+        let v = [74, 88, 91, 63, 97];
+        let shown = Measure::ALL.into_iter().zip(v).map(|(what, value)| Shown { what, value, alert: what == Measure::Heat }).collect();
+        let (px, w, h) = picture(&Reading { shown, ..Default::default() }, 1.5).unwrap();
+        std::fs::write("compteur.bin", px).unwrap();
+        println!("{w}x{h}");
+        return;
+    }
+    if arg == "techniques" {
+        for g in games::detect() {
+            let f = upscale::look(&g);
+            println!("{} : {f:?}", g.name);
+            upscale::advice(&g, "NVIDIA GeForce RTX 3060 Laptop GPU", &f, None).iter().for_each(|(a, b)| println!("    {a} : {b}"));
+        }
+        return;
+    }
+    if arg == "leger" {
+        let dire = |s: &tidy::State| {
+            for (f, e) in tidy::FEATURES.iter().zip(&s.features) {
+                println!("  {} actif={} mémoire={}", f.title, e.0, e.1);
+            }
+            for a in &s.startup {
+                println!("  démarrage : {} actif={} conseillé={}", a.label, a.on, a.light);
+            }
+            println!("  gardées {} changements {}", s.kept, s.changed);
+        };
+        println!("AVANT");
+        dire(&tidy::read());
+        println!("ALLÉGÉ {:?}", tidy::lighten());
+        dire(&tidy::read());
+        if std::env::args().nth(2).is_some() {
+            return;
+        }
+        println!("REMIS, refusés {}", tidy::restore_all());
+        dire(&tidy::read());
+        return;
+    }
+    if arg == "raccourci" {
+        let l = win::desktop_link();
+        println!("bureau : {l:?}");
+        if let (Some(l), Ok(me)) = (l, std::env::current_exe()) {
+            println!("créé {:?} ; existe {} ; cible {:?}", win::make_link(&l, &me), l.is_file(), win::link_target(&l));
+            println!("tenu à jour {} ; plus récente {:?}", win::refresh_link(), win::newer_version());
+        }
+        return;
+    }
+    if arg == "illustrer" {
+        for g in games::detect() {
+            println!("{} : gardée {:?} nouvelle {}", g.name, art::kept(&g), art::fetch(&g));
+        }
+        return;
+    }
+    if arg == "memoire" {
+        let pid = std::process::id();
+        println!("ancienne {:?} puis {:?}", win::set_memory_priority(pid, 2), win::set_memory_priority(pid, 5));
+        println!("fichier d'échange fixe : {:?}", win::fixed_page_file());
+        return;
+    }
+    if arg == "nvml" {
+        println!("{:?}", pleinregime::nvml::Nvml::open().map(|n| n.read()));
+        return;
+    }
+    if arg == "remettre" {
+        println!("refusés {}", tidy::restore_all());
+        return;
+    }
+    if arg == "demarrage" {
+        println!("activé : {}", win::set_autostart(true));
+        std::thread::sleep(Duration::from_secs(4));
+        println!("retiré : {}", win::set_autostart(false));
+        return;
+    }
+    if arg == "service" {
+        let n = "Spooler";
+        println!("tourne={} arrêt={}", win::service_running(n), win::stop_service(n));
+        std::thread::sleep(Duration::from_secs(2));
+        println!("tourne={} reprise={}", win::service_running(n), win::start_service(n));
+        std::thread::sleep(Duration::from_secs(2));
+        println!("tourne={}", win::service_running(n));
+        let g = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+        println!("guid aller-retour : {}", win::guid_from_str(g).map(|x| win::guid_to_string(&x)).as_deref() == Some(g));
+        return;
+    }
+    if arg == "reparer" {
+        println!("recover: {:?}", recover());
+        println!("{}", photo().join("\n"));
+        return;
+    }
+    let mut g = games::from_exe(std::path::Path::new("C:\\jeux\\test\\jeu.exe"));
+    println!("jeu: {g:?}");
+    g.protected = arg == "protege";
+    let avant = photo();
+    println!("AVANT\n{}\napplis {:?}", avant.join("\n"), apps::running(&apps::catalog(&[]), &win::usage()).iter().map(|r| (r.label.clone(), r.memory)).collect::<Vec<_>>());
+    let e = Engine::default();
+    e.update(&Config::default(), &[]);
+    e.observe(|| {});
+    e.start(g, if arg == "temoin" { Run::Witness } else { Run::Launch });
+    println!("en jeu: {}", attendre(&e, Phase::Playing, 60));
+    std::thread::sleep(Duration::from_secs(1));
+    println!("PENDANT\n{}", photo().join("\n"));
+    for l in &e.status.lock().unwrap().lines {
+        println!("  {:?} {}", l.outcome, l.text);
+    }
+    println!("applis {:?}", apps::running(&apps::catalog(&[]), &win::usage()).iter().map(|r| r.label.clone()).collect::<Vec<_>>());
+    if arg == "crash" {
+        println!("arrêt brutal simulé");
+        std::process::abort();
+    }
+    println!("fin: {}", attendre(&e, Phase::Idle, 60));
+    println!("bilan: {:#?}", e.status.lock().unwrap().ending);
+    let apres = photo();
+    println!("APRÈS identique à AVANT : {}", avant == apres);
+    if avant != apres {
+        println!("{}", apres.join("\n"));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    println!("applis {:?}", apps::running(&apps::catalog(&[]), &win::usage()).iter().map(|r| r.label.clone()).collect::<Vec<_>>());
+}

@@ -1,0 +1,168 @@
+//! Mise à jour : lit la dernière version publiée sur GitHub, la télécharge, la vérifie et la
+//! pose à côté de celle-ci. Rien n'est lancé sans un clic.
+//!
+//! Chaque publication porte une fiche, `version.txt` : une signature, puis la version, la
+//! taille et l'empreinte du programme. La clé qui signe n'est pas dans le dépôt : même avec le
+//! compte GitHub, personne ne peut faire accepter un autre programme.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+
+use ed25519_compact::{PublicKey, Signature};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::config::log;
+use crate::win;
+
+const DEPOT: &str = "https://github.com/BlondBrutal/plein-regime/releases";
+const CLE: &str = "661e1e0af77933419db67dfe21c94bf1ad23adf3cc2996f037508d82a544de65";
+/// Suit le réglage « Mises à jour automatiques ».
+pub static ON: AtomicBool = AtomicBool::new(true);
+/// Au-delà, ce n'est pas notre programme.
+const MAX: usize = 60 << 20;
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+struct Fiche {
+    app: String,
+    version: String,
+    size: usize,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Etat {
+    /// Celle-ci est la dernière.
+    AJour,
+    /// Téléchargée, vérifiée, prête à ouvrir.
+    Prete(PathBuf, String),
+    /// Pas de réponse, ou une fiche illisible.
+    Injoignable,
+    /// La signature ou l'empreinte ne correspond pas : rien n'est gardé.
+    Refusee,
+}
+
+/// Dernière version vérifiée et son empreinte, relue juste avant de l'ouvrir.
+static VERIFIEE: Mutex<Option<(PathBuf, [u8; 32])>> = Mutex::new(None);
+
+fn hexa<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// La fiche, seulement si elle est signée avec `cle`.
+fn lire(texte: &[u8], cle: &str) -> Option<Fiche> {
+    let coupe = texte.iter().position(|b| *b == b'\n')?;
+    let signature = Signature::new(hexa(std::str::from_utf8(&texte[..coupe]).ok()?.trim())?);
+    let reste = &texte[coupe + 1..];
+    PublicKey::new(hexa(cle)?).verify(reste, &signature).ok()?;
+    serde_json::from_slice(reste).ok().filter(|f: &Fiche| f.app == "plein-regime" && numero(&f.version).is_some())
+}
+
+/// « 2.10 » ou « 2.9.2 », dans le format des versions de Windows. Rien d'autre que des
+/// chiffres : ce texte sert à former une adresse et un nom de fichier.
+fn numero(v: &str) -> Option<u64> {
+    let n: Vec<u16> = v.split('.').map(|p| p.parse().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit()))).collect::<Option<_>>()?;
+    (2..=3).contains(&n.len()).then(|| (0..4).fold(0, |a, i| a << 16 | n.get(i).copied().unwrap_or(0) as u64))
+}
+
+fn empreinte(octets: &[u8]) -> [u8; 32] {
+    Sha256::digest(octets).into()
+}
+
+fn depot() -> String {
+    // Seulement pour les essais : un faux GitHub sur ce PC.
+    #[cfg(feature = "demo")]
+    if let Ok(s) = std::env::var("PR_DEPOT") {
+        return s;
+    }
+    DEPOT.into()
+}
+
+/// Cherche une version plus récente et la prépare. À faire hors d'une partie.
+pub fn chercher() -> Etat {
+    let e = tenter().unwrap_or_else(|e| e);
+    match &e {
+        Etat::Prete(_, v) => log(&format!("mise à jour : la {v} est prête")),
+        Etat::Refusee => log("mise à jour : fichier refusé, signature ou empreinte fausse"),
+        _ => {}
+    }
+    e
+}
+
+fn tenter() -> Result<Etat, Etat> {
+    let depot = depot();
+    let texte = win::download(&format!("{depot}/latest/download/version.txt"), 4096).ok_or(Etat::Injoignable)?;
+    let f = lire(&texte, CLE).ok_or(Etat::Refusee)?;
+    let (v, moi) = (numero(&f.version).ok_or(Etat::Refusee)?, std::env::current_exe().map_err(|_| Etat::Injoignable)?);
+    // Jamais de retour en arrière, même signé.
+    if v <= win::file_version(&moi.to_string_lossy()).unwrap_or(u64::MAX) {
+        return Ok(Etat::AJour);
+    }
+    let attendue: [u8; 32] = hexa(&f.sha256).ok_or(Etat::Refusee)?;
+    let nom = format!("PleinRegime-{}.exe", f.version);
+    let la = moi.parent().ok_or(Etat::Injoignable)?.join(&nom);
+    if !std::fs::read(&la).is_ok_and(|o| empreinte(&o) == attendue) {
+        if f.size > MAX {
+            return Err(Etat::Refusee);
+        }
+        let octets = win::download(&format!("{depot}/download/v{}/{nom}", f.version), f.size).ok_or(Etat::Injoignable)?;
+        if octets.len() != f.size || empreinte(&octets) != attendue {
+            return Err(Etat::Refusee);
+        }
+        // Écrit à côté puis renommé : jamais de programme à moitié copié.
+        let part = la.with_extension("part");
+        let pose = std::fs::write(&part, &octets).is_ok() && win::file_version(&part.to_string_lossy()) == Some(v) && std::fs::rename(&part, &la).is_ok();
+        if !pose {
+            let _ = std::fs::remove_file(&part);
+            return Err(Etat::Injoignable);
+        }
+    }
+    *VERIFIEE.lock().unwrap() = Some((la.clone(), attendue));
+    Ok(Etat::Prete(la, f.version))
+}
+
+/// Le fichier est-il encore celui qu'on a vérifié ? Vrai aussi pour une version que
+/// l'utilisateur a posée lui-même à côté : elle ne vient pas d'ici.
+pub fn intacte(p: &Path) -> bool {
+    match &*VERIFIEE.lock().unwrap() {
+        Some((q, e)) if q == p => std::fs::read(p).is_ok_and(|o| empreinte(&o) == *e),
+        _ => true,
+    }
+}
+
+/// Range l'ancienne version dans un sous-dossier, une fois la nouvelle ouverte. Elle n'est
+/// jamais supprimée : on peut toujours y revenir.
+pub fn ranger(ancienne: &Path, dossier: &str) -> bool {
+    let Ok(moi) = std::env::current_exe() else { return false };
+    let (Some(d), Some(nom)) = (ancienne.parent(), ancienne.file_name()) else { return false };
+    let notre = nom.to_string_lossy().to_lowercase();
+    if ancienne == moi || moi.parent() != Some(d) || !notre.starts_with("pleinregime") || !notre.ends_with(".exe") {
+        return false;
+    }
+    let vers = d.join(dossier).join(nom);
+    !vers.exists() && std::fs::create_dir_all(d.join(dossier)).is_ok() && std::fs::rename(ancienne, vers).is_ok()
+}
+
+pub fn self_check() -> bool {
+    // Fiche signée avec une clé d'essai, faite par `outils/publier.py`.
+    const ESSAI: &str = "a969f50addd1a338b82e17d886c36b2c5d27d13c5b2c91db7357b3a6414d309e";
+    const FICHE: &str = "2dfc24ebdcb947112209ef545c28eed495fe70550b0752b4ce334ce8e392b22de5461ba46815ce174ca8c016c4a8afbf1a712a52cf75072108e8c257599b9b09\n{\"app\": \"plein-regime\", \"version\": \"9.8.7\", \"size\": 5, \"sha256\": \"71b4e190fc7a0aa86f24cb18d88c09bfd8a45292f1ae434fac3c0351f4d838d3\"}";
+    let bonne = lire(FICHE.as_bytes(), ESSAI);
+    bonne.as_ref().is_some_and(|f| f.version == "9.8.7" && f.size == 5)
+        && lire(FICHE.replace("9.8.7", "9.8.8").as_bytes(), ESSAI).is_none()
+        && lire(FICHE.as_bytes(), CLE).is_none()
+        && lire(b"", ESSAI).is_none()
+        && lire(b"\n{}", ESSAI).is_none()
+        && hexa::<32>(CLE).is_some_and(|c| PublicKey::new(c).verify(b"", &Signature::new([0; 64])).is_err())
+        && numero("2.10") > numero("2.9.2")
+        && numero("2.10") == Some(2 << 48 | 10 << 32)
+        && ["", "2", "2.x", "2.1.0.0", "../2.1", "+2.1", "2.70000"].iter().all(|v| numero(v).is_none())
+}
