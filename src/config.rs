@@ -132,6 +132,8 @@ pub struct Config {
     pub language: Langue,
     /// Encadrés de l'accueil que l'utilisateur ne veut pas voir.
     pub hidden_cards: BTreeSet<Card>,
+    /// Liste des parties repliée, dans l'historique.
+    pub plays_hidden: bool,
 }
 
 /// Encadrés de l'accueil. L'image du jeu et ses boutons restent toujours.
@@ -175,6 +177,7 @@ impl Default for Config {
             scale: 100,
             language: Langue::Fr,
             hidden_cards: BTreeSet::new(),
+            plays_hidden: false,
         }
     }
 }

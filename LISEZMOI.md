@@ -1,4 +1,4 @@
-# Plein Régime 2.10.1
+# Plein Régime 2.11
 
 Optimise le PC pendant une partie, montre ce que le jeu utilise, dit ce qui l'a freiné, puis remet tout comme avant.
 

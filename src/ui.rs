@@ -1991,8 +1991,9 @@ impl Fenetre {
             return;
         }
         let h1 = 256.0;
-        let lignes = self.parties.len().min(40);
-        let h2 = 30.0 + 2.0 * MARGE + lignes as f32 * 42.0;
+        // Repliée, la liste ne garde que son titre et son bouton.
+        let lignes = if self.cfg.plays_hidden { 0 } else { self.parties.len().min(40) };
+        let h2 = HAUT + TITRE_H + if lignes == 0 { HAUT } else { 36.0 + lignes as f32 * 42.0 + MARGE };
         // Le jeu suivi : celui qu'on a choisi ici, sinon celui de l'accueil, sinon le dernier.
         let mesures = history::measured(&self.parties);
         let suivi = [self.suivi.as_ref(), Some(&self.cfg.selected)].into_iter().flatten().find(|id| mesures.iter().any(|m| m.0 == **id));
@@ -2158,11 +2159,22 @@ impl Fenetre {
         // Position de chaque colonne, en part de la largeur.
         let x = [0.0, 0.245, 0.37, 0.455, 0.555, 0.645, 0.72, 0.805].map(|f| f * w);
         let mut ouvrir = None;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let total = self.parties.len();
+        let titre = if total > 40 { mot("Les 40 dernières parties", "Last 40 sessions") } else { mot("Parties", "Sessions") };
+        let action = if self.cfg.plays_hidden { mot("Afficher", "Show") } else { mot("Masquer", "Hide") };
+        if entete(ui, titre, |d| bouton(d, "", action, Genre::Verre, TITRE_H, true).clicked()) {
+            self.cfg.plays_hidden = !self.cfg.plays_hidden;
+            self.cfg.save();
+        }
+        if lignes == 0 {
+            return;
+        }
+        ui.add_space(6.0);
         let (haut, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
         for (i, t) in [mot("Jeu", "Game"), "Date", mot("Durée", "Length"), "Mode", mot("Images/s", "FPS"), mot("Pires", "Worst"), mot("Chaleur", "Heat"), mot("Frein", "Limit")].iter().enumerate() {
             ui.painter().text(pos2(haut.left() + x[i], haut.center().y), Align2::LEFT_CENTER, *t, moyen(PETIT), discret());
         }
-        ui.spacing_mut().item_spacing.y = 0.0;
         for p in self.parties.iter().rev().take(lignes) {
             let (r, _) = ui.allocate_exact_size(vec2(w, 42.0), Sense::hover());
             if p.trace.as_ref().is_some_and(Trace::sound) {
@@ -2590,7 +2602,7 @@ impl Fenetre {
             // Calculé sur les nombres écrits : le compte tombe juste.
             let [a, b] = l.values.map(|v| v.unwrap_or(0.0));
             let ecart = match i {
-                3 => dire!("{:+.0} points", "{:+.0} points", (b * 100.0).round() - (a * 100.0).round()),
+                3 => format!("{:+.0} %", (b * 100.0).round() - (a * 100.0).round()),
                 4 => format!("{:+.0} °C", b.round() - a.round()),
                 _ => format!("{:+.0} %", ((b / a.max(0.05) - 1.0) * 100.0).min(999.0)),
             };
