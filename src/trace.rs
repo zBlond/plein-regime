@@ -48,6 +48,28 @@ impl Trace {
         let near = |i: usize| self.away[i] > 0 || (i > 0 && self.away[i - 1] > 0) || self.away.get(i + 1).is_some_and(|a| *a > 0);
         (first..self.len().saturating_sub(1)).filter(|i| self.low[*i] > 0 && !near(*i)).min_by_key(|i| self.low[*i]).filter(|i| (self.low[*i] as f32) < usual * 0.7)
     }
+
+    /// Saccades par minute quand la mémoire déborde, puis quand elle a de la place. Rien si
+    /// l'écart ne prouve rien. La première minute charge le jeu : elle ne compte pas.
+    pub fn choked(&self) -> Option<(f32, f32)> {
+        const FULL: u8 = 95;
+        const CALM: u8 = 90;
+        let first = 60_u32.div_ceil(self.step.max(1)) as usize;
+        let rate = |keep: &dyn Fn(u8) -> bool| {
+            let l: Vec<u32> = (first..self.len()).filter(|i| self.fps[*i] > 0 && self.away[*i] == 0 && self.away[*i - 1] == 0 && keep(self.memory[*i])).map(|i| self.hitches[i] as u32).collect();
+            let secs = l.len() as u32 * self.step;
+            (secs >= 120).then(|| (l.iter().sum::<u32>(), secs as f32 / 60.0))
+        };
+        let (full, calm) = (rate(&|m| m >= FULL)?, rate(&|m| m < CALM)?);
+        let (a, b) = (full.0 as f32 / full.1, calm.0 as f32 / calm.1);
+        (full.0 >= 5 && a > 1.8 * b).then_some((a, b))
+    }
+
+    /// Mémoire du PC pendant la partie, de 0 à 1 : moyenne des tranches jouées.
+    pub fn mean_memory(&self) -> f32 {
+        let l: Vec<f32> = (0..self.len()).filter(|i| self.away[*i] == 0).map(|i| self.memory[i] as f32 / 100.0).collect();
+        l.iter().sum::<f32>() / l.len().max(1) as f32
+    }
 }
 
 #[derive(Default)]
@@ -167,5 +189,12 @@ pub fn self_check() -> bool {
         (0..200).for_each(|_| r.add(Moment { secs: 2.0, fps: Some(60.0), memory: 0.5, ..Default::default() }));
         r.finish().is_some_and(|t| t.dip().is_none() && t.step == 10 && t.len() == 40)
     };
-    t.len() < MAX && dip && time && (540..=660).contains(&away) && t.hitches.iter().sum::<u16>() == 1 && calm && Recorder::default().finish().is_none()
+    // 3 saccades par minute quand tout va bien, 12 quand la mémoire déborde.
+    let choked = |bad: u16| {
+        let n = 40;
+        let memory: Vec<u8> = (0..n).map(|i| if i % 2 == 0 { 97 } else { 84 }).collect();
+        let hitches = memory.iter().map(|m| if *m > 90 { bad } else { 1 }).collect();
+        Trace { step: 20, fps: vec![45; n], low: vec![20; n], heat: vec![60; n], away: vec![0; n], memory, hitches }.choked()
+    };
+    choked(4) == Some((12.0, 3.0)) && choked(1).is_none() && t.len() < MAX && dip && time && (540..=660).contains(&away) && t.hitches.iter().sum::<u16>() == 1 && calm && Recorder::default().finish().is_none()
 }

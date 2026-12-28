@@ -10,6 +10,7 @@ Plein Régime prépare un PC Windows pour un jeu, mesure ce que ça change, puis
 
 - **Boost** : ferme ou ralentit les applis de fond que tu as choisies, libère de la mémoire, met en pause les téléchargements de Windows et règle l'alimentation au maximum.
 - **Mesure** : images par seconde, pires moments, saccades, mémoire et température, avec et sans boost. Un écart n'est affiché que s'il dépasse le hasard.
+- **Overlay** : les mesures choisies dans un coin de l'écran, sans gêner la souris en jeu. Hors du jeu, un clic dessus rouvre l'appli.
 - **Explication** : après chaque partie, l'appli dit ce qui l'a freinée et quoi changer.
 - **Retour en arrière** : tout est remis à la fin de la partie, même après un plantage ou une extinction.
 
@@ -31,8 +32,8 @@ Il faut Windows 10 ou 11, en 64 bits.
 ## Ce qu'il ne fait pas
 
 - Il ne touche ni à l'antivirus, ni au pare-feu, ni aux mises à jour de Windows.
-- Il ne lit pas et ne modifie pas les jeux protégés par un anticheat, et n'ajoute rien dans leur dossier. Son compteur ne s'affiche jamais sur Valorant.
-- Il n'envoie aucune donnée sur toi ou tes parties. Il utilise Internet pour télécharger l'image d'un jeu (Microsoft Store ou Steam) et ses propres mises à jour (GitHub).
+- Il ne lit pas et ne modifie pas les jeux protégés par un anticheat, et n'ajoute rien dans leur dossier. Son overlay est coupé sur Valorant : tu peux l'y autoriser, à tes risques, dans les réglages.
+- Il n'envoie aucune donnée sur toi ou tes parties. Il utilise Internet pour télécharger l'image d'un jeu (Microsoft Store ou Steam) et ses propres mises à jour (GitHub). Pour un jeu d'Epic ou ajouté à la main, son nom est cherché sur Steam.
 
 ## Pour les développeurs
 

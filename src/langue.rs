@@ -45,6 +45,7 @@ pub fn fixe(fr: &str) -> &str {
 
 const FIXES: &[(&str, &str)] = &[
     ("Mémoire compressée", "Compressed memory"),
+    ("Outil Capture", "Snipping Tool"),
     ("Windows y tasse ce qui sert peu", "Windows packs rarely used data there"),
     ("Machine virtuelle", "Virtual machine"),
     ("WSL, Docker ou l'appli Claude", "WSL, Docker or the Claude app"),

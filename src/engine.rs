@@ -24,7 +24,8 @@ use crate::history::{self, Play, Setup};
 use crate::laptop;
 use crate::limits::{Facts, Tally};
 use crate::metrics::{self, Card, Mean, Probe, Sample};
-use crate::overlay::{Counter, Measure, Reading, Shown};
+use crate::tidy;
+use crate::overlay::{self, Measure, Overlay, Reading, Shown};
 use crate::ram;
 use crate::sound::{self, Sound};
 use crate::win::{self, Mode};
@@ -178,6 +179,8 @@ struct Shared {
     games: Vec<Game>,
     /// Programmes du jeu en cours, pour le reconnaître dans les mesures.
     playing: Vec<String>,
+    /// Ses programmes ouverts, tant qu'on joue.
+    pids: Vec<u32>,
     /// Jeu dont le boost vient d'être arrêté à la main : pas de relance automatique.
     ignore: Option<String>,
     /// Jeux déjà ouverts à l'arrivée de l'appli ou au réglage de l'option : seul un
@@ -330,6 +333,7 @@ impl Engine {
     fn finish(&self, game: &Game, setup: Option<Setup>, fps: Option<fps::Score>, message: String) {
         let boosted = setup.is_some();
         log(&format!("  fin : {message} {fps:?}"));
+        let lighten = tidy::left();
         let (parts, heat, limit, watts, wanted, trace) = {
             let mut l = self.live.lock().unwrap();
             let trace = l.trace.finish();
@@ -339,9 +343,13 @@ impl Engine {
             if let Some(m) = l.tally.memory_line() {
                 log(&format!("  {m}"));
             }
-            (l.mean.get(), l.hottest, l.tally.verdict(&Facts { id: &game.id, card, fps, hz, seen, stuck: &l.stuck }), l.tally.watts(), l.tally.wanted(), trace)
+            (l.mean.get(), l.hottest, l.tally.verdict(&Facts { id: &game.id, card, fps, hz, seen, stuck: &l.stuck, trace: trace.as_ref(), lighten }), l.tally.watts(), l.tally.wanted(), trace)
         };
-        self.shared.lock().unwrap().playing.clear();
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.playing.clear();
+            s.pids.clear();
+        }
         let mut st = self.status.lock().unwrap();
         let secs = st.since.map_or(0, |t| t.elapsed().as_secs());
         let play = Play {
@@ -391,6 +399,7 @@ impl Engine {
             let mut next = Instant::now() + Duration::from_millis(400);
             let mut scan = Instant::now();
             let mut hot: Option<Instant> = None;
+            let mut shown: Option<Overlay> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(120));
                 let phase = me.phase();
@@ -403,14 +412,16 @@ impl Engine {
                     let wait = match (visible, phase) {
                         (true, _) if quick => 250,
                         (true, _) => 1000,
-                        // Le compteur affiché dans le jeu demande des chiffres frais.
-                        (_, Phase::Playing) if me.shared.lock().unwrap().cfg.counter => 2000,
+                        // L'overlay demande des chiffres frais.
+                        (_, Phase::Playing) if shown.is_some() => 2000,
+                        _ if overlay::asked() => 1000,
                         (_, Phase::Playing) => 5000,
                         _ => 0,
                     };
                     if wait > 0 {
                         me.measure(&mut probe, phase, &mut hot);
                     }
+                    me.overlay(&mut shown);
                     next = Instant::now() + Duration::from_millis(if wait == 0 { 1000 } else { wait });
                     if visible {
                         wake();
@@ -541,7 +552,10 @@ impl Engine {
         if o.free_memory {
             self.game_first(s, game, list);
             let before = win::memory().free;
-            if win::purge_standby() {
+            if !pids_of(&win::processes(), game).is_empty() {
+                // Cette réserve contient surtout les fichiers du jeu : il devrait les relire.
+                self.say(Outcome::Skipped, mot("Mémoire en réserve gardée : le jeu est déjà ouvert", "Memory cache kept: the game is already open"));
+            } else if win::purge_standby() {
                 std::thread::sleep(Duration::from_millis(300));
                 let gain = win::memory().free.saturating_sub(before);
                 let extra = if gain > 50 << 20 { dire!(" ({} récupérés)", " ({} freed)", gb(gain)) } else { String::new() };
@@ -654,6 +668,7 @@ impl Engine {
                         s.save();
                     }
                 }
+                win::Closed::Back => self.say(Outcome::Failed, dire!("{} se relance toute seule, laissée ouverte", "{} keeps restarting itself, left open", app.label)),
                 win::Closed::Refused => {
                     if let Some((path, args)) = back {
                         s.asked.push((app.names.clone(), path, args));
@@ -715,12 +730,13 @@ impl Engine {
 
     fn slow_background(&self, s: &mut Session, game: &Game, list: &[App]) {
         let mut done = vec![];
+        let own = win::family(&win::processes(), &game.processes);
         for r in apps::running(list, &win::usage()) {
             let Some(app) = list.iter().find(|a| a.key == r.key) else { continue };
             if app.never_slow || Self::needed(game, &r.key) || game.processes.iter().any(|g| app.owns(g)) {
                 continue;
             }
-            for pid in &r.pids {
+            for pid in r.pids.iter().filter(|p| !own.contains(p)) {
                 if let Some(old) = win::set_priority(*pid, BELOW_NORMAL_PRIORITY_CLASS) {
                     s.slowed.push(Slowed { pid: *pid, name: app.names.join("|"), priority: old });
                     win::set_eco(*pid, true);
@@ -738,9 +754,10 @@ impl Engine {
     /// Rien n'est fermé, et chacun retrouve son rang après la partie.
     fn game_first(&self, s: &mut Session, game: &Game, list: &[App]) {
         let before = win::memory().free;
+        let own = win::family(&win::processes(), &game.processes);
         for u in win::usage() {
             let known = apps::HELPERS.iter().any(|h| h.eq_ignore_ascii_case(&u.name)) || list.iter().any(|a| !a.never_slow && a.owns(&u.name));
-            if !known || game.processes.iter().any(|g| g.eq_ignore_ascii_case(&u.name)) {
+            if !known || own.contains(&u.pid) {
                 continue;
             }
             if let Some(old) = win::set_memory_priority(u.pid, LOW_MEMORY_PRIORITY) {
@@ -786,9 +803,11 @@ impl Engine {
         self.set_phase(Phase::Waiting);
         let mut last_seen: Option<Instant> = None;
         let mut last_relief = Instant::now();
+        let mut reliefs = 0;
+        // Ce que l'appli elle-même coûte pendant la partie, pour le journal.
+        let mut own: Option<(Instant, Duration)> = None;
         let mut raised: Vec<u32> = vec![];
         let mut fps: Option<Fps> = None;
-        let mut counter: Option<Counter> = None;
         // Certains jeux n'ont jamais leur fenêtre au premier plan sous leur propre nom : tant
         // qu'on ne l'y a pas vue, on ne peut pas dire qu'elle en est partie.
         let mut was_front = false;
@@ -821,6 +840,7 @@ impl Engine {
                 }
                 if last_seen.is_none() {
                     traced = Instant::now();
+                    own = Some((traced, win::own_cpu()));
                 }
                 last_seen = Some(Instant::now());
                 let away = self.away(&pids, &mut was_front, &fps);
@@ -839,7 +859,7 @@ impl Engine {
                     m.heat = l.sample.heat;
                     l.trace.add(m);
                 }
-                self.count(&mut counter, game, &pids);
+                self.shared.lock().unwrap().pids.clone_from(&pids);
                 if boosted && p.options.priority && !game.protected {
                     for pid in pids {
                         if !raised.contains(&pid) {
@@ -858,13 +878,15 @@ impl Engine {
             } else if last_seen.is_none() && started.elapsed() > FORGOTTEN {
                 break;
             }
-            // Mémoire presque pleine en jeu : on resserre les applis restées ouvertes,
-            // une fois par minute au plus. Le jeu et ses fichiers ne sont pas touchés.
+            // Mémoire presque pleine en jeu : on resserre les applis restées ouvertes qui ont
+            // regonflé. Rarement, et sans vider la réserve de Windows : elle compte déjà comme
+            // libre, et le disque ne travaille pas pour rien en pleine partie.
             let m = win::memory();
-            if boosted && p.options.free_memory && m.free < m.total / 8 && last_relief.elapsed() > Duration::from_secs(60) {
-                still_there(&s.hinted).for_each(|q| win::trim_memory(q.pid));
-                win::purge_useless_standby();
+            if boosted && p.options.free_memory && m.free < m.total / 16 && last_relief.elapsed() > Duration::from_secs(120) {
+                let big: Vec<u32> = win::usage().into_iter().filter(|u| u.mem > 40 << 20).map(|u| u.pid).collect();
+                still_there(&s.hinted).filter(|q| big.contains(&q.pid)).for_each(|q| win::trim_memory(q.pid));
                 last_relief = Instant::now();
+                reliefs += 1;
             }
             if (0..10).any(|_| {
                 std::thread::sleep(Duration::from_millis(200));
@@ -882,7 +904,14 @@ impl Engine {
                 break;
             }
         }
-        drop(counter);
+        if let Some((t, cpu)) = own.filter(|o| o.0.elapsed().as_secs() >= MIN_PLAY) {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
+            let part = win::own_cpu().saturating_sub(cpu).as_secs_f32() / t.elapsed().as_secs_f32() / cores;
+            log(&format!("  Plein Régime : {:.2} % du processeur en jeu", part * 100.0));
+        }
+        if reliefs > 0 {
+            log(&format!("  mémoire resserrée {reliefs} fois en jeu"));
+        }
         win::set_memory_priority(std::process::id(), NORMAL_MEMORY_PRIORITY);
         let score = fps.as_ref().and_then(|f| f.score());
         drop(fps);
@@ -912,14 +941,17 @@ impl Engine {
         [fps, s.heat, part(s.parts_mem.total()), part(s.parts_cpu.total()), s.parts_gpu.map(|g| g.total() * 100.0)]
     }
 
-    /// Tient à jour le compteur posé sur le jeu, ou le retire si l'option est coupée.
-    fn count(&self, counter: &mut Option<Counter>, game: &Game, pids: &[u32]) {
-        let (on, corner, limit, wanted) = {
-            let c = &self.shared.lock().unwrap().cfg;
-            (c.counter, c.corner, c.heat_limit, c.shown.clone())
+    /// Tient à jour l'overlay : pendant une partie, ou dès que l'appli est réduite en
+    /// overlay. Sinon, il est retiré.
+    fn overlay(&self, slot: &mut Option<Overlay>) {
+        let playing = self.phase() == Phase::Playing;
+        let (on, corner, percent, limit, wanted, pids) = {
+            let s = self.shared.lock().unwrap();
+            let c = &s.cfg;
+            (c.overlay, c.corner, c.overlay_scale, c.heat_limit, c.shown.clone(), s.pids.clone())
         };
-        if !on || !counter_allowed(game) {
-            *counter = None;
+        if !(overlay::asked() || playing && on) || self.barred() {
+            *slot = None;
             return;
         }
         let read = self.measures();
@@ -932,15 +964,30 @@ impl Engine {
             };
             Some(Shown { what, value: v.round() as u32, alert })
         });
-        let r = Reading { shown: shown.collect(), corner };
-        counter.get_or_insert_with(Counter::start).set(r, pids);
+        let r = Reading { shown: shown.collect(), corner, percent };
+        slot.get_or_insert_with(Overlay::start).set(r, &pids);
+    }
+
+    /// Un jeu où l'overlay est interdit est ouvert, ou va l'être.
+    pub fn barred(&self) -> bool {
+        if self.shared.lock().unwrap().cfg.overlay_valorant {
+            return false;
+        }
+        let id = self.status.lock().unwrap().id.clone();
+        (self.phase() != Phase::Idle && id == VALORANT) || win::processes().iter().any(|p| is_valorant(&p.name))
     }
 }
 
-/// Le compteur est une simple fenêtre, mais l'anticheat de Valorant est le plus strict : on
-/// n'affiche rien par-dessus ce jeu.
-pub fn counter_allowed(game: &Game) -> bool {
-    game.id != "valorant" && !game.processes.iter().any(|p| p.to_lowercase().starts_with("valorant"))
+const VALORANT: &str = "valorant";
+
+fn is_valorant(program: &str) -> bool {
+    program.to_lowercase().starts_with(VALORANT)
+}
+
+/// L'overlay est une simple fenêtre, mais l'anticheat de Valorant est le plus strict : on
+/// n'affiche rien par-dessus ce jeu, sauf si l'utilisateur l'a demandé.
+pub fn strictest(game: &Game) -> bool {
+    game.id == VALORANT || game.processes.iter().any(|p| is_valorant(p))
 }
 
 fn pids_of(procs: &[win::Proc], game: &Game) -> Vec<u32> {

@@ -1,5 +1,4 @@
-//! La fenêtre : tableau de bord, jeux, réglages, historique, Windows allégé et
-//! mini-fenêtre.
+//! La fenêtre : tableau de bord, jeux, réglages, historique et Windows allégé.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,9 +12,9 @@ use eframe::egui::*;
 use crate::apps;
 use crate::charts::*;
 use crate::config::{self, Accent, Card, Config, CustomApp, Options, Profile};
-use crate::engine::{diagnose, gb, Advice, Engine, Fix, Outcome, Phase, Run, Summary, SPAN};
+use crate::engine::{diagnose, gb, strictest, Advice, Engine, Fix, Outcome, Phase, Run, Summary, SPAN};
 use crate::games::{self, Game, Store};
-use crate::history::{self, Gap, Play, Versuses};
+use crate::history::{self, Gap, Play, Proof, Versuses};
 use crate::images::{self, Look};
 use crate::limits::{Cause, Limit};
 use crate::metrics::Parts;
@@ -26,7 +25,7 @@ use crate::upscale::{self, Found};
 use crate::art;
 use crate::langue::{self, fixe, mot, Langue};
 use crate::laptop::{self, Power};
-use crate::overlay::{Corner, Measure};
+use crate::overlay::{self, Corner, Measure};
 use crate::update::{self, Etat};
 use crate::{ico, metrics, ram, sound, tray, win};
 
@@ -37,9 +36,6 @@ const GRILLE: f32 = 14.0;
 pub const GRANDE: Vec2 = vec2(1180.0, 800.0);
 /// En dessous, le texte deviendrait trop petit.
 pub const MINIMUM: Vec2 = vec2(1000.0, 560.0);
-const MINI: Vec2 = vec2(328.0, 158.0);
-/// Hauteur d'une ligne de mesures dans la petite fenêtre.
-const MINI_RANG: f32 = 45.0;
 pub const TITRE: &str = "Plein Régime";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,16 +45,6 @@ enum Page {
     Reglages,
     Historique,
     Windows,
-}
-
-/// Tout est en points Windows, sans notre propre zoom.
-#[derive(Clone, Copy)]
-struct Retour {
-    coin: Pos2,
-    taille: Vec2,
-    maximisee: bool,
-    /// Où la mini-fenêtre a été posée : si elle n'a pas bougé, on revient au même endroit.
-    mini: Pos2,
 }
 
 enum Modale {
@@ -145,11 +131,31 @@ struct Textures {
     haut: [u8; 3],
 }
 
+/// Ce que vise le menu du clic droit : un jeu, ou une partie par son rang.
+enum Vise {
+    Jeu(String),
+    Partie(usize),
+}
+
+/// Ce qu'il faut pour remettre un jeu retiré de la liste, ou une partie effacée.
+enum Retire {
+    Partie(usize, Box<Play>),
+    /// Ajouté à la main : sa place et sa fiche.
+    Ajoute(usize, Box<Game>),
+    Trouve(String),
+}
+
 pub struct Fenetre {
     cfg: Config,
     jeux: Vec<Game>,
     arrivee: Arc<Mutex<Option<Vec<Game>>>>,
     charge: bool,
+    /// Temps de jeu des parties qui ne sont plus dans l'historique.
+    effacees: Vec<history::Time>,
+    /// Jeux trouvés sur ce PC, y compris ceux retirés de la liste.
+    trouves: Vec<Game>,
+    /// Dernier jeu retiré, et le message qui propose d'annuler.
+    retire: Option<(String, Retire)>,
     looks: HashMap<String, Textures>,
     demande: Sender<(Game, Option<String>, bool)>,
     recu: Receiver<Look>,
@@ -167,6 +173,8 @@ pub struct Fenetre {
     parties: Vec<Play>,
     message: Option<String>,
     modale: Option<Modale>,
+    /// Menu du clic droit : sur quoi, et où.
+    menu: Option<(Vise, Pos2)>,
     modale_a: f64,
     page: Page,
     page_a: f64,
@@ -175,9 +183,8 @@ pub struct Fenetre {
     phase_vue: Phase,
     fermeture: bool,
     lance: bool,
-    mini: bool,
-    /// Place de la grande fenêtre, pour y revenir.
-    retour: Option<Retour>,
+    /// Fenêtre ouverte à l'image d'avant.
+    ouverte: bool,
     /// Taille de la grande fenêtre et plein écran : repris au prochain démarrage.
     fenetre: Option<(f32, f32, bool)>,
     direct: bool,
@@ -213,6 +220,8 @@ pub struct Fenetre {
     devant: bool,
     /// Ce que Windows fait tourner, lu à l'ouverture de sa page.
     menage: Option<tidy::State>,
+    /// Page de Windows ouverte : jusqu'à quand relire, et prochaine lecture.
+    guette: Option<(f64, f64)>,
     /// Techniques d'images trouvées dans le dossier de chaque jeu.
     techniques: Arc<Mutex<HashMap<String, Found>>>,
     /// Comment passer ce portable en mode rapide. Vide sur un PC fixe.
@@ -251,12 +260,18 @@ impl Fenetre {
                 }
             });
         }
+        let moteur = Engine::default();
+        moteur.update(&cfg, &[]);
         let (a_illustrer, liste) = channel::<Game>();
         let (dit, illustres) = channel::<Game>();
         {
-            let ctx = ctx.clone();
+            let (ctx, e) = (ctx.clone(), moteur.clone());
             std::thread::spawn(move || {
                 for g in liste {
+                    // Jamais sur Internet pendant une partie.
+                    while e.phase() != Phase::Idle {
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
                     if art::fetch(&g) {
                         let _ = dit.send(g);
                         ctx.request_repaint();
@@ -264,8 +279,6 @@ impl Fenetre {
                 }
             });
         }
-        let moteur = Engine::default();
-        moteur.update(&cfg, &[]);
         {
             let ctx = ctx.clone();
             let (e, dit) = (moteur.clone(), std::cell::Cell::new(true));
@@ -315,6 +328,9 @@ impl Fenetre {
             jeux: vec![],
             arrivee,
             charge: true,
+            effacees: history::older(),
+            trouves: vec![],
+            retire: None,
             looks: HashMap::new(),
             demande,
             recu,
@@ -329,6 +345,7 @@ impl Fenetre {
             parties,
             message,
             modale: None,
+            menu: None,
             modale_a: 0.0,
             page: Page::Accueil,
             page_a: 0.0,
@@ -337,8 +354,7 @@ impl Fenetre {
             phase_vue: Phase::Idle,
             fermeture: false,
             lance: false,
-            mini: false,
-            retour: None,
+            ouverte: false,
             fenetre: None,
             direct: false,
             reduire,
@@ -358,6 +374,7 @@ impl Fenetre {
             recherche: Default::default(),
             devant: false,
             menage: None,
+            guette: None,
             techniques: Default::default(),
             portable: laptop::tip(),
         };
@@ -454,6 +471,8 @@ impl Fenetre {
             self.menage = Some(tidy::read());
         }
         self.page = p;
+        self.menu = None;
+        self.guette = None;
         self.page_a = ctx.input(|i| i.time);
     }
 
@@ -481,23 +500,90 @@ impl Fenetre {
         let _ = self.demande.send((g.clone(), img, g.id == self.cfg.selected));
     }
 
-    /// Les jeux ajoutés à la main complètent ou corrigent ceux trouvés.
+    /// Les jeux ajoutés à la main complètent ou corrigent ceux trouvés, et ceux qu'on a
+    /// retirés n'y sont plus.
     fn fusionner(&mut self) {
+        self.jeux = self.trouves.clone();
         for c in self.cfg.custom_games.clone() {
             if !Path::new(&c.target).is_file() {
                 continue;
             }
+            let c = Game { protected: games::guarded(&c), ..c };
             match self.jeux.iter_mut().find(|g| g.id == c.id) {
                 Some(g) if !g.found() || g.custom => *g = c,
                 Some(_) => {}
                 None => self.jeux.push(c),
             }
         }
+        self.jeux.retain(|g| !self.cfg.hidden_games.contains(&g.id));
         if !self.jeux.iter().any(|g| g.id == self.cfg.selected) {
             let premier = self.jeux.iter().find(|g| g.found()).or(self.jeux.first());
             self.cfg.selected = premier.map(|g| g.id.clone()).unwrap_or_default();
+            // Il passe à l'accueil : il lui faut sa grande image, pas seulement sa vignette.
+            if let Some(g) = self.jeu() {
+                self.demander_image(g);
+            }
         }
         self.sauver();
+    }
+
+    /// Retire un jeu de la liste, sans toucher au jeu lui-même. Un clic à côté se rattrape :
+    /// le message propose d'annuler.
+    fn retirer(&mut self, id: &str) {
+        let Some(nom) = self.jeux.iter().find(|g| g.id == id).map(|g| g.name.clone()) else { return };
+        // Ajouté à la main, il s'oublie. Trouvé tout seul, il reviendrait : on le retient.
+        let rang = self.cfg.custom_games.iter().position(|c| c.id == id && !self.trouves.iter().any(|g| g.id == id));
+        let quoi = match rang {
+            Some(i) => Retire::Ajoute(i, Box::new(self.cfg.custom_games.remove(i))),
+            None => {
+                self.cfg.hidden_games.insert(id.to_string());
+                Retire::Trouve(id.to_string())
+            }
+        };
+        let m = dire!("{nom} n'est plus dans ta liste. Le jeu reste installé.", "{nom} is no longer in your list. The game stays installed.");
+        self.message = Some(m.clone());
+        self.retire = Some((m, quoi));
+        self.fusionner();
+    }
+
+    fn annuler_retrait(&mut self) {
+        match self.retire.take().map(|r| r.1) {
+            Some(Retire::Ajoute(i, g)) => self.cfg.custom_games.insert(i.min(self.cfg.custom_games.len()), *g),
+            Some(Retire::Trouve(id)) => {
+                self.cfg.hidden_games.remove(&id);
+            }
+            Some(Retire::Partie(i, p)) => {
+                history::put_back(i, *p);
+                self.parties = history::load();
+                self.message = None;
+                return;
+            }
+            None => {}
+        }
+        self.remettre();
+    }
+
+    fn supprimer_partie(&mut self, rang: usize) {
+        let Some((i, p)) = self.parties.get(rang).and_then(history::remove) else {
+            self.message = Some(mot("Cette partie n'a pas pu être supprimée.", "This session could not be deleted.").into());
+            return;
+        };
+        self.parties = history::load();
+        let m = dire!("Partie de {} du {} supprimée.", "{} session of {} deleted.", p.name, jour(&p.date));
+        self.message = Some(m.clone());
+        self.retire = Some((m, Retire::Partie(i, Box::new(p))));
+    }
+
+    /// Un jeu revenu dans la liste reçoit son décor, s'il ne l'avait pas encore.
+    fn remettre(&mut self) {
+        self.message = None;
+        self.fusionner();
+        self.jeux.iter().filter(|g| !self.looks.contains_key(&g.id)).for_each(|g| self.demander_image(g));
+    }
+
+    /// Programmes de tous les jeux, même retirés de la liste : jamais proposés à la fermeture.
+    fn programmes_des_jeux(&self) -> Vec<String> {
+        self.trouves.iter().chain(&self.jeux).flat_map(|g| g.processes.clone()).collect()
     }
 
     fn choisir_programme(&mut self, ctx: &Context, pour: Option<Game>) {
@@ -550,7 +636,7 @@ impl Fenetre {
             return None;
         }
         let connues = ouvertes.iter().filter(|a| ferme(&a.key) == (false, false)).map(|a| (Fermer::Connue(a.key.clone()), a.label.clone(), a.memory));
-        let des_jeux: Vec<String> = self.jeux.iter().flat_map(|g| g.processes.clone()).collect();
+        let des_jeux = self.programmes_des_jeux();
         let lourds = metrics::heaviest(&win::usage(), 40);
         let nouvelles = apps::addable(&catalogue, &des_jeux).into_iter().filter_map(|(exe, nom)| {
             let taille = lourds.iter().find(|l| l.0.eq_ignore_ascii_case(&exe))?.1;
@@ -649,7 +735,7 @@ impl Fenetre {
 
     /// Page affichée, telle que le fil qui mesure la reconnaît.
     fn ecran(&self) -> u8 {
-        if self.mini { u8::MAX } else { self.page as u8 }
+        self.page as u8
     }
 
     /// Fumée de toutes les vitres, puis de chacune, dans l'ordre où elles sont dessinées.
@@ -702,7 +788,7 @@ impl Fenetre {
     fn poignee(&self, ui: &Ui, zone: Rect) {
         let ctx = ui.ctx();
         let r = ui.interact(zone, Id::new("poignée"), Sense::click_and_drag());
-        if r.double_clicked() && !self.mini {
+        if r.double_clicked() {
             let maxi = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!maxi));
         } else if r.drag_started_by(PointerButton::Primary) {
@@ -743,8 +829,9 @@ impl Fenetre {
         let avant = d.cursor().right();
         self.commandes(&mut d);
         self.commandes = Rect::from_min_max(pos2(d.min_rect().left(), r.top()), pos2(avant, r.bottom()));
-        if rond(&mut d, ico::PICTURE_IN_PICTURE_2, mot("Mini-fenêtre", "Mini window"), Genre::Verre).clicked() {
-            self.basculer_mini(&ctx, true);
+        let aide = if self.overlay_permis() { mot("Réduire en overlay", "Shrink to overlay") } else { mot("Réduire. L'overlay est coupé sur Valorant.", "Minimize. The overlay is off on Valorant.") };
+        if rond(&mut d, ico::PICTURE_IN_PICTURE_2, aide, Genre::Verre).clicked() {
+            self.passer_en_overlay(&ctx);
         }
     }
 
@@ -777,9 +864,9 @@ impl Fenetre {
     fn ajuster_zoom(&self, ctx: &Context) {
         let z = ctx.zoom_factor();
         let t = ctx.screen_rect().size() * z;
-        let voulu = if self.mini { 1.0 } else { (t.x / GRANDE.x).min((t.y / GRANDE.y).max(1.0)).clamp(MINIMUM.x / GRANDE.x, 1.6) };
+        let voulu = (t.x / GRANDE.x).min((t.y / GRANDE.y).max(1.0)).clamp(MINIMUM.x / GRANDE.x, 1.6);
         // La taille choisie dans les réglages, tant que toute la largeur reste visible.
-        let voulu = if self.mini { voulu } else { (voulu * self.cfg.scale as f32 / 100.0).min(t.x / MINIMUM.x).max(0.76) };
+        let voulu = (voulu * self.cfg.scale as f32 / 100.0).min(t.x / MINIMUM.x).max(0.76);
         // Par paliers, pour ne pas redessiner toutes les lettres à chaque pixel.
         let voulu = (voulu * 50.0 + 0.01).floor() / 50.0;
         if (voulu - z).abs() > 0.005 && t.x > 100.0 {
@@ -787,52 +874,20 @@ impl Fenetre {
         }
     }
 
-    fn basculer_mini(&mut self, ctx: &Context, mini: bool) {
-        let z = ctx.zoom_factor();
-        let (int, ext, maxi) = ctx.input(|i| {
-            let v = i.viewport();
-            (v.inner_rect.unwrap_or(i.screen_rect), v.outer_rect.unwrap_or(i.screen_rect), v.maximized.unwrap_or(false))
-        });
-        let (int, ext) = (int.size() * z, Rect::from_min_max((ext.min.to_vec2() * z).to_pos2(), (ext.max.to_vec2() * z).to_pos2()));
-        let bord = (ext.size() - int).max(Vec2::ZERO);
-        // La fenêtre se croit encore coiffée de la barre de Windows : on retire sa hauteur.
-        let barre = vec2(0.0, if self.integree { win::title_bar_height() } else { 0.0 });
-        let place = |taille: Vec2, mini: Vec2, coin: Pos2| {
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize((mini - barre) / z));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize((taille - barre) / z));
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition((coin.to_vec2() / z).to_pos2()));
-        };
-        self.mini = mini;
-        let petite = MINI + vec2(0.0, if self.cfg.shown.len() > 3 { MINI_RANG } else { 0.0 });
-        if maxi && mini {
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
-        }
-        ctx.send_viewport_cmd(ViewportCommand::Resizable(!mini));
-        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if mini { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }));
-        if mini {
-            // Elle se range dans le coin en haut à droite de la grande.
-            let coin = pos2(ext.right() - MINI.x - bord.x, ext.top().max(0.0));
-            self.retour = Some(Retour { coin: ext.min, taille: int, maximisee: maxi, mini: coin });
-            place(petite, petite, coin);
+    /// La fenêtre s'efface et l'overlay prend sa place. Sur Valorant, sauf s'il y est
+    /// autorisé, l'appli se range seulement.
+    fn passer_en_overlay(&mut self, ctx: &Context) {
+        overlay::ask(self.overlay_permis() && !self.moteur.barred());
+        if self.cfg.tray {
+            self.se_ranger();
         } else {
-            let r = self.retour.take().unwrap_or(Retour { coin: ext.min, taille: GRANDE, maximisee: false, mini: ext.min });
-            let taille = if r.maximisee { GRANDE } else { r.taille };
-            let mut coin = r.coin;
-            if r.maximisee || (ext.min - r.mini).length() > 12.0 {
-                // Déplacée entre-temps : la grande s'ouvre au même endroit, sans dépasser de l'écran.
-                coin = pos2(ext.right() - taille.x - bord.x, ext.top());
-                let n = ctx.native_pixels_per_point().unwrap_or(1.0);
-                let c = ext.center();
-                if let Some(a) = win::work_area((c.x * n) as i32, (c.y * n) as i32).map(|a| a.map(|v| v as f32 / n)) {
-                    coin.x = coin.x.min(a[2] - taille.x - bord.x).max(a[0]);
-                    coin.y = coin.y.min(a[3] - taille.y - bord.y).max(a[1]);
-                }
-            }
-            place(taille, MINIMUM, coin);
-            if r.maximisee {
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
-            }
+            self.noter_taille();
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
+    }
+
+    fn overlay_permis(&self) -> bool {
+        self.cfg.overlay_valorant || !self.jeu().is_some_and(strictest)
     }
 
     /// Carte à sa place, avec le court fondu de la page. Renvoie la hauteur que son
@@ -1089,11 +1144,6 @@ impl Fenetre {
                 self.chercher_techniques(&ctx, g);
                 self.ouvrir(&ctx, Modale::Astuces);
             }
-            if g.custom && rond(&mut haut, ico::TRASH_2, mot("Retirer ce jeu de la liste", "Remove this game from the list"), Genre::Fume).clicked() {
-                self.cfg.custom_games.retain(|c| c.id != g.id);
-                self.jeux.retain(|c| c.id != g.id);
-                self.fusionner();
-            }
         }
 
         let mut c = ui.new_child(UiBuilder::new().max_rect(texte).layout(Layout::top_down(Align::Min)));
@@ -1106,6 +1156,7 @@ impl Fenetre {
         };
         // Au repos, rien à signaler : le nom du jeu suffit.
         let etat = match phase {
+            Phase::Idle if g.id.is_empty() && !self.charge => Some(("", mot("Ta liste est vide : ajoute un jeu dans « Jeux »", "Your list is empty: add a game in “Games”"))),
             Phase::Idle if g.id.is_empty() => Some(("", mot("Recherche de tes jeux…", "Looking for your games…"))),
             Phase::Idle if !g.found() => Some((ico::TRIANGLE_ALERT, mot("Pas trouvé sur ce PC", "Not found on this PC"))),
             Phase::Idle => None,
@@ -1296,7 +1347,7 @@ impl Fenetre {
             }
             return;
         }
-        let ([sans, avec], _) = history::compare(&self.parties, &g.id);
+        let ([sans, avec], preuve) = history::compare(&self.parties, &g.id);
         let accent = charte(ui.ctx()).accent;
         let max = sans.iter().chain(avec.iter()).copied().fold(1.0, f32::max);
         if sans.is_none() && avec.is_none() {
@@ -1312,8 +1363,16 @@ impl Fenetre {
         let bas = Rect::from_min_max(pos2(r.left(), r.bottom() - 34.0), r.max);
         let mut b = ui.new_child(UiBuilder::new().max_rect(bas).layout(Layout::left_to_right(Align::Center)));
         if sans.is_some() && avec.is_some() {
-            let aide = mot("Images, saccades, mémoire et température, avec et sans boost.", "Frames, stutters, memory and temperature, with and without the boost.");
-            if bulle(bouton(&mut b, "", mot("Comparer", "Compare"), Genre::Verre, 34.0, true), aide).clicked() {
+            // L'encadré garde ses deux barres : ce qu'elles prouvent se lit au survol du bouton.
+            let dit = match preuve {
+                Proof::Missing => String::new(),
+                Proof::Short { boosted: true } => mot("Parties avec boost trop courtes pour conclure.", "Boosted sessions too short to tell.").into(),
+                Proof::Short { boosted: false } => mot("Parties sans boost trop courtes pour conclure.", "Unboosted sessions too short to tell.").into(),
+                Proof::Mixed => mot("Trop d'écart d'une partie à l'autre pour conclure.", "Sessions vary too much to tell.").into(),
+                Proof::Solid(p, ..) if p.abs() < 3.0 => mot("Pas d'écart net.", "No clear gap.").into(),
+                Proof::Solid(p, ..) => dire!("{p:+.0} % avec le boost.", "{p:+.0} % with the boost."),
+            };
+            if bulle(bouton(&mut b, "", mot("Comparer", "Compare"), Genre::Verre, 34.0, true), &dit).clicked() {
                 self.ouvrir(&ui.ctx().clone(), Modale::Comparer);
             }
         } else if sans.is_none() && phase == Phase::Idle && g.found() {
@@ -1432,6 +1491,13 @@ impl Fenetre {
         (ferme && !requis && p.options.close_apps, requis)
     }
 
+    /// Reste-t-elle ouverte pendant le boost de ce jeu, alors qu'elle pourrait se fermer ?
+    fn a_fermer(&self, g: &Game, k: &str) -> bool {
+        let p = self.cfg.profile(&g.id);
+        let requis = matches!((g.store, k), (Store::Steam, "steam") | (Store::Epic, "epic"));
+        g.id == self.cfg.selected && !requis && apps::catalog(&self.cfg.custom_apps).iter().any(|a| a.key == k && !apps::closes(&p, a))
+    }
+
     /// Ce que la fermeture rendra, à droite du titre.
     fn gain_applis(&self, g: &Game) -> String {
         let liste = self.moteur.live.lock().unwrap().sample.apps.clone();
@@ -1531,6 +1597,7 @@ impl Fenetre {
         let total = self.jeux.len() + 1;
         let (z, _) = ui.allocate_exact_size(vec2(w, total.div_ceil(n) as f32 * (h + GRILLE)), Sense::hover());
         let mut choisi = None;
+        let mut retire = None;
         let mut ajout = false;
         for i in 0..total {
             let b = Rect::from_min_size(z.min + vec2((i % n) as f32 * (l + GRILLE), (i / n) as f32 * (h + GRILLE)), vec2(l, h));
@@ -1580,7 +1647,8 @@ impl Fenetre {
                 job.wrap = text::TextWrapping::truncate_at_width(place);
                 p.layout_job(job)
             });
-            let joue: u64 = self.parties.iter().filter(|q| q.id == g.id).map(|q| q.secs).sum();
+            let avant: u64 = self.effacees.iter().filter(|e| e.0 == g.id).map(|e| e.2).sum();
+            let joue = avant + self.parties.iter().filter(|q| q.id == g.id).map(|q| q.secs).sum::<u64>();
             // Une deuxième ligne seulement si elle dit quelque chose.
             let sous = match (g.found(), joue) {
                 (false, _) => mot("À localiser", "To locate").to_string(),
@@ -1591,15 +1659,38 @@ impl Fenetre {
             p.galley(pos2(b.left() + 14.0, y - ga.size().y / 2.0), ga, c1);
             p.text(pos2(b.left() + 14.0, b.bottom() - 17.0), Align2::LEFT_CENTER, sous, corps(PETIT), c2);
             r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, sel, &g.name));
-            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() && libre {
+            let r = r.on_hover_cursor(CursorIcon::PointingHand);
+            if r.clicked() && libre {
                 sound::play(sound::Sound::Click);
                 choisi = Some(g.id.clone());
             }
+            if r.secondary_clicked() && libre {
+                self.menu = r.interact_pointer_pos().map(|p| (Vise::Jeu(g.id.clone()), p));
+            }
+            if r.has_focus() && libre && ctx.input(|i| i.key_pressed(Key::Delete)) {
+                retire = Some(g.id.clone());
+            }
         }
-        if let Some(id) = choisi {
+        if let Some((Vise::Jeu(id), ou)) = self.menu.take().filter(|_| libre) {
+            let lignes = [(ico::TRASH_2, mot("Supprimer", "Remove")), (ico::GAMEPAD_2, mot("Charger", "Load")), (ico::X, mot("Annuler", "Cancel"))];
+            match menu(&ctx, ou, &lignes) {
+                None => self.menu = Some((Vise::Jeu(id), ou)),
+                Some(Some(0)) => retire = Some(id),
+                Some(Some(1)) => choisi = Some(id),
+                Some(_) => {}
+            }
+        }
+        if let Some(id) = retire {
+            self.retirer(&id);
+        } else if let Some(id) = choisi {
             self.choisir(&ctx, id);
         } else if ajout && libre {
             self.choisir_programme(&ctx, None);
+        }
+        let absents = self.trouves.iter().filter(|g| self.cfg.hidden_games.contains(&g.id)).count();
+        if absents > 0 && libre && bouton(ui, "", &dire!("Remettre les jeux retirés ({absents})", "Put removed games back ({absents})"), Genre::Verre, 34.0, true).clicked() {
+            self.cfg.hidden_games.clear();
+            self.remettre();
         }
         if self.charge {
             ui.horizontal(|ui| {
@@ -1611,20 +1702,21 @@ impl Fenetre {
 
     // ───────────── Réglages ─────────────
 
-    /// Deux colonnes : ce jeu et l'accueil à gauche, l'appli à droite. Les encadrés du bas
-    /// finissent à la même hauteur.
+    /// Deux colonnes, ce jeu et l'overlay à gauche, l'appli à droite, qui finissent à la même
+    /// hauteur. L'affichage de l'accueil prend toute la largeur dessous.
     fn reglages(&mut self, ui: &mut Ui, g: &Game) {
         type Encadre = (&'static str, f32, fn(&mut Fenetre, &mut Ui, &Game));
         let ctx = ui.ctx().clone();
         let w = ui.available_width();
         let a = (w * 0.62).round();
         let colonnes: [(f32, f32, &[Encadre]); 2] = [
-            (0.0, a, &[("réglages du jeu", 400.0, Self::reglages_jeu), ("applis du jeu", 130.0, Self::reglages_applis), ("affichage", 236.0, Self::reglages_affichage)]),
-            (a + GAP, w - a - GAP, &[("réglages de l'appli", 400.0, |s, ui, _| s.reglages_generaux(ui)), ("apparence", 300.0, |s, ui, _| s.apparence(ui))]),
+            (0.0, a, &[("réglages du jeu", 400.0, Self::reglages_jeu), ("applis du jeu", 130.0, Self::reglages_applis), ("overlay", 226.0, Self::reglages_overlay)]),
+            (a + GAP, w - a - GAP, &[("réglages de l'appli", 420.0, |s, ui, _| s.reglages_generaux(ui)), ("apparence", 330.0, |s, ui, _| s.apparence(ui))]),
         ];
         let haut = |l: &[Encadre]| l.iter().map(|e| hauteur(&ctx, e.0, e.1)).sum::<f32>() + GAP * (l.len() - 1) as f32;
         let total = haut(colonnes[0].2).max(haut(colonnes[1].2));
-        let (z, _) = ui.allocate_exact_size(vec2(w, total), Sense::hover());
+        let bas = hauteur(&ctx, "affichage", 126.0);
+        let (z, _) = ui.allocate_exact_size(vec2(w, total + GAP + bas), Sense::hover());
         for (x, l, encadres) in colonnes {
             let mut y = z.top();
             let reste = total - haut(encadres);
@@ -1635,6 +1727,8 @@ impl Fenetre {
                 y += h + GAP;
             }
         }
+        let vu = self.bloc(ui, Rect::from_min_size(pos2(z.left(), z.top() + total + GAP), vec2(w, bas)), |s, ui| s.reglages_affichage(ui));
+        retenir(&ctx, "affichage", vu);
     }
 
     fn reglages_applis(&mut self, ui: &mut Ui, g: &Game) {
@@ -1642,7 +1736,7 @@ impl Fenetre {
         let titre = dire!("Applis à fermer pour {}", "Apps to close for {}", g.name);
         let clic = entete(ui, &titre, |d| bouton(d, ico::PLUS, mot("Ajouter une appli", "Add an app"), Genre::Verre, TITRE_H, true).clicked());
         if clic {
-            let jeux: Vec<String> = self.jeux.iter().flat_map(|g| g.processes.clone()).collect();
+            let jeux = self.programmes_des_jeux();
             let l = apps::addable(&apps::catalog(&self.cfg.custom_apps), &jeux);
             self.ouvrir(&ctx, Modale::Ajout(l));
         }
@@ -1668,7 +1762,7 @@ impl Fenetre {
         }
     }
 
-    fn reglages_affichage(&mut self, ui: &mut Ui, _: &Game) {
+    fn reglages_affichage(&mut self, ui: &mut Ui) {
         titre_carte(ui, mot("Affichage", "Display"));
         ui.add_space(2.0);
         texte(ui, mot("Encadrés de l'accueil", "Cards on the home page"), moyen(TEXTE), BLANC);
@@ -1692,19 +1786,70 @@ impl Fenetre {
                 }
             }
         });
-        ui.add_space(8.0);
-        texte(ui, mot("Compteur en jeu et petite fenêtre", "In-game counter and small window"), moyen(TEXTE), BLANC);
-        // « Température » est aussi le nom d'un encadré : chaque série a son propre nom.
-        ui.push_id("mesures", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
-                for m in Measure::ALL {
-                    let on = self.cfg.shown.contains(&m);
-                    if etiquette(ui, m.name(), "", on) {
-                        // Il en reste toujours une : la petite fenêtre ne peut pas être vide.
-                        change |= if on { self.cfg.shown.len() > 1 && self.cfg.shown.remove(&m) } else { self.cfg.shown.insert(m) };
-                    }
+        ui.add_space(4.0);
+        if change {
+            self.sauver();
+        }
+    }
+
+    /// Tout ce qui règle l'overlay.
+    fn reglages_overlay(&mut self, ui: &mut Ui, g: &Game) {
+        titre_carte(ui, "Overlay");
+        ui.add_space(2.0);
+        let l = Ligne {
+            titre: mot("L'afficher pendant les parties", "Show it while you play"),
+            aide: mot(
+                "En jeu, la souris passe au travers. Hors du jeu, un clic dessus rouvre l'appli. En plein écran exclusif, il ne se voit pas : choisis « fenêtré sans bordure » dans le jeu.",
+                "In game, the mouse goes through it. Outside the game, click it to reopen the app. It can't show in exclusive full screen: choose borderless in the game.",
+            ),
+            ..Default::default()
+        };
+        let mut change = interrupteur(ui, &mut self.cfg.overlay, l);
+        if strictest(g) {
+            let l = Ligne {
+                titre: mot("Aussi sur Valorant, à tes risques", "On Valorant too, at your own risk"),
+                aide: mot(
+                    "L'overlay ne touche pas au jeu, mais son anticheat, Vanguard, pourrait se tromper. Une sanction peut bloquer ton PC pour tous les jeux de Riot, pas seulement ton compte. Le jeu a son propre compteur, sans risque : Paramètres, Vidéo, Statistiques.",
+                    "The overlay does not touch the game, but its anti-cheat, Vanguard, could get it wrong. A penalty can block your PC for every Riot game, not just your account. The game has its own risk-free counter: Settings, Video, Stats.",
+                ),
+                note: mot("Son anticheat peut bloquer tout ton PC, pas seulement ton compte", "Its anti-cheat can block your whole PC, not just your account"),
+                hors: !self.cfg.overlay,
+                ..Default::default()
+            };
+            change |= interrupteur(ui, &mut self.cfg.overlay_valorant, l);
+        }
+        ui.add_space(6.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 24.0;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                texte(ui, "Position", moyen(TEXTE), BLANC);
+                let actuel = Corner::ALL.iter().position(|c| *c == self.cfg.corner).unwrap_or(0);
+                if let Some(i) = coins(ui, actuel, Corner::ALL.map(Corner::name)) {
+                    self.cfg.corner = Corner::ALL[i];
+                    change = true;
                 }
+                texte(ui, self.cfg.corner.name(), corps(PETIT), discret());
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                texte(ui, mot("Taille", "Size"), moyen(TEXTE), BLANC);
+                if let Some(v) = glissiere(ui, mot("Taille de l'overlay", "Overlay size"), self.cfg.overlay_scale, overlay::SIZES, 5) {
+                    self.cfg.overlay_scale = v;
+                    change = true;
+                }
+                ui.add_space(2.0);
+                texte(ui, mot("Mesures", "Readings"), moyen(TEXTE), BLANC);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+                    for m in Measure::ALL {
+                        let on = self.cfg.shown.contains(&m);
+                        if etiquette(ui, m.name(), "", on) {
+                            // Il en reste toujours une : l'overlay ne peut pas être vide.
+                            change |= if on { self.cfg.shown.len() > 1 && self.cfg.shown.remove(&m) } else { self.cfg.shown.insert(m) };
+                        }
+                    }
+                });
             });
         });
         ui.add_space(4.0);
@@ -1722,22 +1867,22 @@ impl Fenetre {
         let o = &mut p.options;
         let (ferme, seul) = (o.close_apps, win::screen_count() < 2);
         let l = |titre, aide| Ligne { titre, aide, ..Default::default() };
-        let gauche: [(&mut bool, Ligne); 7] = [
+        // Ce qui ne peut pas servir n'est pas montré : la priorité avec un anticheat, le
+        // deuxième écran quand il n'y en a qu'un.
+        let mut lignes: Vec<(&mut bool, Ligne)> = vec![
             (&mut o.power, l(mot("Alimentation au maximum", "Maximum power"), mot("Le processeur garde sa pleine vitesse.", "The processor keeps its full speed."))),
             (&mut o.close_apps, l(mot("Fermer les applis ouvertes", "Close open apps"), mot("Le plus gros gain quand la mémoire est pleine.", "The biggest gain when memory is full."))),
             (&mut o.slow_background, l(mot("Ralentir ce qui reste ouvert", "Slow down what stays open"), mot("Le jeu passe avant les autres applis.", "The game comes before other apps."))),
             (&mut o.free_memory, l(mot("Mémoire : le jeu d'abord", "Memory: game first"), mot("Vide la réserve de Windows et fait passer les programmes de fond après le jeu.", "Clears the Windows cache and puts background programs after the game."))),
             (&mut o.downloads, l(mot("Téléchargements en pause", "Downloads paused"), mot("Ceux de Windows, le temps de la partie.", "Windows downloads, while you play."))),
-            (
-                &mut o.priority,
-                Ligne { hors: g.protected, note: if g.protected { mot("Ce jeu a un anticheat", "This game has an anti-cheat") } else { "" }, ..l(mot("Priorité haute pour le jeu", "High priority for the game"), mot("Moins de saccades quand le processeur sature.", "Less stutter when the processor is full.")) },
-            ),
-            (
-                &mut p.second_screen_off,
-                Ligne { hors: seul, note: if seul { mot("Un seul écran est branché", "Only one screen is connected") } else { "" }, ..l(mot("Éteindre le deuxième écran", "Turn off the second screen"), mot("Toute la carte graphique pour le jeu.", "The whole graphics card for the game.")) },
-            ),
         ];
-        let droite: [(&mut bool, Ligne); 7] = [
+        if !g.protected {
+            lignes.push((&mut o.priority, l(mot("Priorité haute pour le jeu", "High priority for the game"), mot("Moins de saccades quand le processeur sature.", "Less stutter when the processor is full."))));
+        }
+        if !seul {
+            lignes.push((&mut p.second_screen_off, l(mot("Éteindre le deuxième écran", "Turn off the second screen"), mot("Toute la carte graphique pour le jeu.", "The whole graphics card for the game."))));
+        }
+        lignes.extend([
             (&mut o.game_mode, l(mot("Mode Jeu, sans capture vidéo", "Game Mode, no video capture"), mot("Coupe l'enregistrement caché de Windows.", "Turns off hidden Windows recording."))),
             (&mut o.gpu, l(mot("Carte graphique puissante", "Powerful graphics card"), mot("Utile sur les PC qui en ont deux.", "Useful on PCs that have two."))),
             (&mut o.services, l(mot("Services Windows en pause", "Windows services paused"), mot("Indexation, préchargement, télémétrie.", "Indexing, preloading, telemetry."))),
@@ -1749,9 +1894,10 @@ impl Fenetre {
                 Ligne { hors: !ferme, note: mot("Un texte non envoyé sera perdu", "Text you have not sent will be lost"), ..l(mot("Fermer les navigateurs d'office", "Force browsers to close"), mot("Même s'ils posent une question. Les onglets reviennent après la partie.", "Even if they ask a question. Tabs come back after the session.")) },
             ),
             (&mut o.reopen, Ligne { hors: !ferme, ..l(mot("Rouvrir les applis à la fin", "Reopen apps at the end"), mot("Elles reviennent après la partie.", "They come back after the session.")) }),
-        ];
+        ]);
+        let droite = lignes.split_off(lignes.len().div_ceil(2));
         ui.columns(2, |cols| {
-            for (ui, liste) in cols.iter_mut().zip([gauche, droite]) {
+            for (ui, liste) in cols.iter_mut().zip([lignes, droite]) {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for (v, l) in liste {
                     interrupteur(ui, v, l);
@@ -1791,19 +1937,6 @@ impl Fenetre {
             tray::show(self.cfg.tray);
             change = true;
         }
-        change |= interrupteur(ui, &mut self.cfg.counter, l(mot("Compteur en jeu", "In-game counter"), mot("Les mesures choisies dans « Affichage », dans un coin de l'écran. Jamais sur Valorant. En plein écran exclusif, il ne se voit pas : choisis « fenêtré sans bordure » dans le jeu.", "The readings chosen in “Display”, in a corner of the screen. Never on Valorant. It can't show in exclusive full screen: choose borderless in the game.")));
-        if self.cfg.counter {
-            let coins = [(ico::ARROW_UP_LEFT, Corner::TopLeft), (ico::ARROW_UP_RIGHT, Corner::TopRight), (ico::ARROW_DOWN_LEFT, Corner::BottomLeft), (ico::ARROW_DOWN_RIGHT, Corner::BottomRight)];
-            ui.horizontal(|ui| {
-                ui.add_space(54.0);
-                let actuel = coins.iter().position(|c| c.1 == self.cfg.corner).unwrap_or(0);
-                if let Some(i) = segments(ui, "coin", &coins.map(|c| (c.0, String::new())), actuel, 34.0) {
-                    self.cfg.corner = coins[i].1;
-                    change = true;
-                }
-            });
-            ui.add_space(4.0);
-        }
         if interrupteur(ui, &mut self.cfg.sounds, l(mot("Sons", "Sounds"), mot("Clics, début et fin du boost.", "Clicks, start and end of the boost."))) {
             sound::ON.store(self.cfg.sounds, Ordering::Relaxed);
             sound::play(sound::Sound::Toggle);
@@ -1833,14 +1966,6 @@ impl Fenetre {
             change = true;
         }
         ui.add_space(4.0);
-        let aide = mot("Un fichier texte sur ton PC et tes parties, à joindre si tu signales un souci.", "A text file about your PC and your sessions, to attach if you report a problem.");
-        if bulle(bouton(ui, "", mot("Enregistrer un diagnostic", "Save a diagnostic"), Genre::Verre, 34.0, true), aide).clicked() {
-            self.message = Some(match self.diagnostic() {
-                Some(p) => dire!("Diagnostic enregistré : {p}", "Diagnostic saved: {p}"),
-                None => mot("Le diagnostic n'a pas pu être enregistré.", "The diagnostic could not be saved.").into(),
-            });
-            self.aller(&ui.ctx().clone(), Page::Accueil);
-        }
         let cherche = self.recherche.lock().unwrap().is_some();
         let nom = if cherche { mot("Recherche en cours…", "Looking…") } else { mot("Chercher une mise à jour", "Check for updates") };
         if bouton(ui, "", nom, Genre::Verre, 34.0, !cherche && self.moteur.phase() == Phase::Idle).clicked() {
@@ -1973,6 +2098,17 @@ impl Fenetre {
 
     // ───────────── Historique ─────────────
 
+    /// Là où l'on regarde quand une partie s'est mal passée.
+    fn bouton_diagnostic(&mut self, ui: &mut Ui, h: f32) {
+        let aide = mot("Un fichier texte sur ton PC et tes parties, à joindre si tu signales un souci.", "A text file about your PC and your sessions, to attach if you report a problem.");
+        if bulle(bouton(ui, "", mot("Enregistrer un diagnostic", "Save a diagnostic"), Genre::Verre, h, true), aide).clicked() {
+            self.message = Some(match self.diagnostic() {
+                Some(p) => dire!("Diagnostic enregistré : {p}", "Diagnostic saved: {p}"),
+                None => mot("Le diagnostic n'a pas pu être enregistré.", "The diagnostic could not be saved.").into(),
+            });
+        }
+    }
+
     fn historique(&mut self, ui: &mut Ui) {
         let w = ui.available_width();
         if self.parties.is_empty() {
@@ -1986,6 +2122,7 @@ impl Fenetre {
                     if bouton(ui, "", mot("Aller à l'accueil", "Go to the home page"), Genre::Verre, 38.0, true).clicked() {
                         s.aller(&ui.ctx().clone(), Page::Accueil);
                     }
+                    s.bouton_diagnostic(ui, 38.0);
                 });
             });
             return;
@@ -2096,6 +2233,8 @@ impl Fenetre {
                 let essayer = if actuel.options == Options::BALANCED { "Maximum" } else { mot("Équilibré", "Balanced") };
                 let petit = if longs >= 2 {
                     mot("Écart trop petit pour trancher", "Too close to call").to_string()
+                } else if longs == 1 && g.iter().any(|x| x.setup.is_none() && !x.long) {
+                    mot("Joue 10 min sans boost pour comparer", "Play 10 min without the boost to compare").to_string()
                 } else if longs == 1 {
                     dire!("Joue 10 min en {essayer} pour comparer", "Play 10 min in {essayer} to compare")
                 } else {
@@ -2111,7 +2250,7 @@ impl Fenetre {
 
     fn temps_par_jeu(&mut self, ui: &mut Ui) {
         titre_carte(ui, mot("Temps par jeu", "Time per game"));
-        let v = history::by_game(&self.parties);
+        let v = history::by_game(&self.parties, &self.effacees);
         let total: u64 = v.iter().map(|x| x.2).sum();
         // Teintes fixes par jeu, dans l'ordre de leur première partie.
         const TEINTES: [Color32; 6] = [
@@ -2123,9 +2262,9 @@ impl Fenetre {
             Color32::from_rgb(0x98, 0x87, 0xEF),
         ];
         let mut ordre: Vec<&str> = vec![];
-        for p in &self.parties {
-            if !ordre.contains(&p.id.as_str()) {
-                ordre.push(&p.id);
+        for id in self.effacees.iter().map(|e| &e.0).chain(self.parties.iter().map(|p| &p.id)) {
+            if !ordre.contains(&id.as_str()) {
+                ordre.push(id);
             }
         }
         let teinte = |id: &str| TEINTES.get(ordre.iter().position(|o| *o == id).unwrap_or(9)).copied().unwrap_or(blanc(120));
@@ -2163,7 +2302,12 @@ impl Fenetre {
         let total = self.parties.len();
         let titre = if total > 40 { mot("Les 40 dernières parties", "Last 40 sessions") } else { mot("Parties", "Sessions") };
         let action = if self.cfg.plays_hidden { mot("Afficher", "Show") } else { mot("Masquer", "Hide") };
-        if entete(ui, titre, |d| bouton(d, "", action, Genre::Verre, TITRE_H, true).clicked()) {
+        let bascule = entete(ui, titre, |d| {
+            let clic = bouton(d, "", action, Genre::Verre, TITRE_H, true).clicked();
+            self.bouton_diagnostic(d, TITRE_H);
+            clic
+        });
+        if bascule {
             self.cfg.plays_hidden = !self.cfg.plays_hidden;
             self.cfg.save();
         }
@@ -2175,8 +2319,21 @@ impl Fenetre {
         for (i, t) in [mot("Jeu", "Game"), "Date", mot("Durée", "Length"), "Mode", mot("Images/s", "FPS"), mot("Pires", "Worst"), mot("Chaleur", "Heat"), mot("Frein", "Limit")].iter().enumerate() {
             ui.painter().text(pos2(haut.left() + x[i], haut.center().y), Align2::LEFT_CENTER, *t, moyen(PETIT), discret());
         }
-        for p in self.parties.iter().rev().take(lignes) {
-            let (r, _) = ui.allocate_exact_size(vec2(w, 42.0), Sense::hover());
+        let libre = self.moteur.phase() == Phase::Idle;
+        let visee = match &self.menu {
+            Some((Vise::Partie(i), _)) => Some(*i),
+            _ => None,
+        };
+        let mut menu_ici = None;
+        for (rang, p) in self.parties.iter().enumerate().rev().take(lignes) {
+            let (r, ligne) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+            if ligne.secondary_clicked() && libre {
+                menu_ici = ligne.interact_pointer_pos().map(|p| (Vise::Partie(rang), p));
+            }
+            // La ligne visée s'éclaire : on voit quelle partie va partir.
+            if visee == Some(rang) || visee.is_none() && libre && ligne.hovered() {
+                ui.painter().rect_filled(r.expand2(vec2(8.0, -1.0)), CornerRadius::same(10), blanc(if visee.is_some() { 26 } else { 12 }));
+            }
             if p.trace.as_ref().is_some_and(Trace::sound) {
                 let mut b = ui.new_child(UiBuilder::new().id_salt((p.date.d, p.date.mo, p.date.h, p.date.mi, p.secs)).max_rect(r).layout(Layout::right_to_left(Align::Center)));
                 if bulle(bouton(&mut b, "", mot("Déroulé", "Timeline"), Genre::Verre, 28.0, true), mot("Ce qui s'est passé pendant cette partie", "What happened during this session")).clicked() {
@@ -2204,6 +2361,16 @@ impl Fenetre {
                 q.text(pos2(r.left() + x[i + 1], y), Align2::LEFT_CENTER, s, corps(TEXTE), if i == 3 { BLANC } else { blanc(215) });
             }
         }
+        if menu_ici.is_some() {
+            self.menu = menu_ici;
+        }
+        if let Some((Vise::Partie(rang), ou)) = self.menu.take().filter(|_| libre) {
+            match menu(ui.ctx(), ou, &[(ico::TRASH_2, mot("Supprimer", "Delete")), (ico::X, mot("Annuler", "Cancel"))]) {
+                None => self.menu = Some((Vise::Partie(rang), ou)),
+                Some(Some(0)) => self.supprimer_partie(rang),
+                Some(_) => {}
+            }
+        }
         if let Some(p) = ouvrir {
             self.ouvrir(&ui.ctx().clone(), Modale::Partie(Box::new(p)));
         }
@@ -2217,8 +2384,21 @@ impl Fenetre {
             Self::note(ui, mot("Boost en cours : ces réglages reviennent dès qu'il s'arrête.", "Boost running: these settings come back when it stops."));
             ui.disable();
         }
-        let etat = self.menage.take().unwrap_or_else(tidy::read);
         let ctx = ui.ctx().clone();
+        let mut etat = self.menage.take().unwrap_or_else(tidy::read);
+        // Un réglage changé dans les paramètres de Windows se voit ici tout de suite : on relit
+        // au retour dans l'appli, et chaque seconde tant qu'une page de Windows est ouverte.
+        let t = ctx.input(|i| i.time);
+        let retour = ctx.input(|i| i.raw.events.iter().any(|e| matches!(e, Event::WindowFocused(true))));
+        if let Some((fin, prochaine)) = self.guette {
+            if t >= prochaine || retour {
+                etat = tidy::read().in_order_of(&etat);
+                self.guette = (t < fin).then_some((fin, t + 1.0));
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else if retour {
+            etat = tidy::read().in_order_of(&etat);
+        }
         let w = ui.available_width();
         // La page tient dans la fenêtre : une longue liste défile dans son encadré.
         let h1 = 152.0;
@@ -2230,7 +2410,7 @@ impl Fenetre {
         // La mémoire rendue, quand on la connaît : c'est ce qui aide à choisir.
         let place = |on: bool, m: u64| if on && m > 5 << 20 { gb(m) } else { String::new() };
         let (mut un, mut deux) = (0.0, 0.0);
-        self.bloc(ui, Rect::from_min_size(z.min + vec2(0.0, h1 + GAP), vec2(a, h2)), |_, ui| {
+        self.bloc(ui, Rect::from_min_size(z.min + vec2(0.0, h1 + GAP), vec2(a, h2)), |s, ui| {
             titre_carte(ui, mot("Fonctions de Windows", "Windows features"));
             un = defiler(ui, "fonctions", |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -2238,7 +2418,16 @@ impl Fenetre {
                     let mut v = *on;
                     let l = Ligne { titre: fixe(f.title), aide: fixe(f.detail), note: if *on { "" } else { fixe(f.after) }, valeur: &place(*on, *mem), hors: false };
                     if interrupteur(ui, &mut v, l) {
-                        f.set(v);
+                        if !f.set(v) {
+                            s.message = Some(if f.page.is_empty() {
+                                mot("Windows a refusé ce changement.", "Windows refused this change.").into()
+                            } else {
+                                win::launch(f.page, "");
+                                s.guette = Some((t + 180.0, t + 1.0));
+                                let nom = fixe(f.title);
+                                dire!("Windows protège ce réglage : change « {nom} » toi-même dans la page qui s'ouvre.", "Windows protects this setting: change “{nom}” yourself on the page that opens.")
+                            });
+                        }
                         change = true;
                     }
                 }
@@ -2302,8 +2491,13 @@ impl Fenetre {
         let mut change = false;
         if bouton(&mut b, "", mot("Tout couper", "Turn all off"), Genre::Plein, 40.0, n > 0).clicked() {
             let (ok, non) = tidy::lighten();
-            let refus = if non > 0 { dire!(" Windows en a refusé {non}.", " Windows refused {non}.") } else { String::new() };
-            self.message = Some(dire!("{ok} éléments coupés.{refus} Redémarre le PC pour récupérer la mémoire.", "{ok} items turned off.{refus} Restart the PC to get the memory back."));
+            let fait = match ok {
+                0 => String::new(),
+                1 => mot("Un élément coupé. Redémarre le PC pour récupérer la mémoire.", "One item turned off. Restart the PC to get the memory back.").into(),
+                n => dire!("{n} éléments coupés. Redémarre le PC pour récupérer la mémoire.", "{n} items turned off. Restart the PC to get the memory back."),
+            };
+            let refus = if non.is_empty() { String::new() } else { dire!("Protégé par Windows : {}. Clique sur son interrupteur pour ouvrir le bon réglage.", "Protected by Windows: {}. Click its switch to open the right setting.", non.join(", ")) };
+            self.message = Some(format!("{fait} {refus}").trim().to_string());
             change = true;
         }
         if bouton(&mut b, "", mot("Tout remettre", "Put all back"), Genre::Verre, 40.0, e.changed > 0).clicked() {
@@ -2391,9 +2585,10 @@ impl Fenetre {
         let bas = Rect::from_min_max(pos2(bas.left(), bas.bottom() - 40.0), bas.max);
         let mut d = ui.new_child(UiBuilder::new().max_rect(bas).layout(Layout::right_to_left(Align::Center)));
         // Le remède d'abord : c'est lui, le bouton principal, quand il y en a un.
-        let (non, genre) = if matches!(l.cause, Cause::Game | Cause::Heat | Cause::Watts) { (mot("Fermer", "Close"), Genre::Plein) } else { (mot("Plus tard", "Later"), Genre::Verre) };
+        let (non, genre) = if l.settled() || matches!(l.cause, Cause::Game | Cause::Heat | Cause::Watts) { (mot("Fermer", "Close"), Genre::Plein) } else { (mot("Plus tard", "Later"), Genre::Verre) };
         fermer |= bouton(&mut d, "", non, genre, 40.0, true).clicked();
         match l.cause {
+            _ if l.settled() => {}
             Cause::Memory if !l.browser.is_empty() && !self.cfg.profile(&g.id).force_browsers => {
                 if bouton(&mut d, "", &dire!("Fermer {} d'office", "Force {} to close", l.browser), Genre::Plein, 40.0, true).clicked() {
                     self.regler(|p| p.force_browsers = true);
@@ -2401,13 +2596,27 @@ impl Fenetre {
                     fermer = true;
                 }
             }
-            Cause::Memory => {
+            Cause::Memory if l.app.as_ref().is_some_and(|a| self.a_fermer(g, &a.0)) => {
+                let (cle, nom) = l.app.clone().unwrap_or_default();
+                let nom = fixe(&nom);
+                if bouton(&mut d, "", &dire!("Fermer {nom} au boost", "Close {nom} when boosting"), Genre::Plein, 40.0, true).clicked() {
+                    self.regler(|p| {
+                        p.options.close_apps = true;
+                        if !p.flipped_apps.remove(&cle) {
+                            p.flipped_apps.insert(cle);
+                        }
+                    });
+                    self.message = Some(dire!("Au prochain boost de {}, {nom} se fermera. Pour changer d'avis : « Applis à fermer ».", "At the next boost of {}, {nom} will close. To undo: “Apps to close”.", g.name));
+                    fermer = true;
+                }
+            }
+            Cause::Memory if l.lightens() => {
                 if bouton(&mut d, "", mot("Alléger Windows", "Lighten Windows"), Genre::Plein, 40.0, true).clicked() {
                     self.aller(&ctx, Page::Windows);
                     fermer = true;
                 }
             }
-            Cause::Graphics | Cause::Processor | Cause::VideoMemory | Cause::Cap => {
+            Cause::Memory | Cause::Graphics | Cause::Processor | Cause::VideoMemory | Cause::Cap => {
                 if bouton(&mut d, "", mot("Réglages du jeu", "Game settings"), Genre::Plein, 40.0, true).clicked() {
                     self.chercher_techniques(&ctx, g);
                     self.ouvrir(&ctx, Modale::Astuces);
@@ -2756,61 +2965,6 @@ impl Fenetre {
         fini
     }
 
-    // ───────────── Mini-fenêtre ─────────────
-
-    fn petite(&mut self, ui: &mut Ui, g: &Game, phase: Phase) {
-        let ctx = ui.ctx().clone();
-        self.poignee(ui, ui.max_rect());
-        plaque(ui, |ui| {
-            let (haut, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-            let mut d = ui.new_child(UiBuilder::new().max_rect(haut).layout(Layout::right_to_left(Align::Center)));
-            if bulle(bouton(&mut d, ico::MAXIMIZE_2, "", Genre::Verre, 30.0, true), mot("Grande fenêtre", "Full window")).clicked() {
-                self.basculer_mini(&ctx, false);
-            }
-            let since = self.moteur.status.lock().unwrap().since;
-            d.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(Label::new(RichText::new(&g.name).font(fort(TEXTE)).color(BLANC)).truncate());
-            });
-            let lues = self.moteur.measures();
-            let choisies: Vec<(Measure, Option<f32>)> = Measure::ALL.into_iter().zip(lues).filter(|(m, _)| self.cfg.shown.contains(m)).collect();
-            // Trois mesures par ligne. En dessous, elles se partagent la largeur.
-            for rang in choisies.chunks(3) {
-                let (z, _) = ui.allocate_exact_size(vec2(ui.available_width(), MINI_RANG - 3.0), Sense::hover());
-                for (i, (m, v)) in rang.iter().enumerate() {
-                    let x = z.left() + z.width() / choisies.len().min(3) as f32 * i as f32;
-                    let n = v.map_or("–".to_string(), |v| match m {
-                        Measure::Fps => format!("{v:.0}"),
-                        Measure::Heat => format!("{v:.0} °C"),
-                        _ => format!("{v:.0} %"),
-                    });
-                    let nom = if *m == Measure::Gpu { mot("Graphique", "Graphics") } else { m.name() };
-                    ui.painter().text(pos2(x, z.top() + 11.0), Align2::LEFT_CENTER, n, gras(MOYEN), BLANC);
-                    ui.painter().text(pos2(x, z.top() + 32.0), Align2::LEFT_CENTER, nom, corps(PETIT), discret());
-                }
-            }
-            ui.add_space(2.0);
-            ui.horizontal(|ui| match phase {
-                Phase::Idle => {
-                    if bouton(ui, ico::PLAY, mot("Booster et lancer", "Boost and launch"), Genre::Plein, 34.0, g.found()).clicked() {
-                        self.demarrer(g, Run::Launch);
-                    }
-                }
-                Phase::Waiting | Phase::Playing => {
-                    if bouton(ui, ico::SQUARE, mot("Arrêter", "Stop"), Genre::Plein, 34.0, true).clicked() {
-                        self.moteur.request_stop();
-                    }
-                    if let Some(s) = since {
-                        ui.label(RichText::new(history::duration(s.elapsed().as_secs())).font(moyen(PETIT)).color(discret()));
-                    }
-                }
-                _ => {
-                    ui.add(Spinner::new().size(20.0).color(charte(&ctx).accent));
-                    let s = if phase == Phase::Boosting { mot("Préparation du PC…", "Getting the PC ready…") } else { mot("Remise en état…", "Restoring…") };
-                    ui.label(RichText::new(s).font(moyen(PETIT)).color(discret()));
-                }
-            });
-        });
-    }
 }
 
 /// Remet tout en état s'il le faut, puis ferme l'appli. Dans un fil à part : ça marche même
@@ -3356,18 +3510,21 @@ impl eframe::App for Fenetre {
         let visible = !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) && !win::put_away(TITRE);
         if visible {
             self.ajuster_zoom(ctx);
-            if !self.mini {
-                let maxi = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                let t = ctx.screen_rect().size() * ctx.zoom_factor();
-                // En plein écran, on garde la taille à reprendre en le quittant.
-                let (w, h) = match self.fenetre.or(self.cfg.window) {
-                    Some((w, h, _)) if maxi => (w, h),
-                    _ => (t.x.round(), t.y.round()),
-                };
-                self.fenetre = Some((w, h, maxi));
+            let maxi = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            let t = ctx.screen_rect().size() * ctx.zoom_factor();
+            // En plein écran, on garde la taille à reprendre en le quittant.
+            let (w, h) = match self.fenetre.or(self.cfg.window) {
+                Some((w, h, _)) if maxi => (w, h),
+                _ => (t.x.round(), t.y.round()),
+            };
+            self.fenetre = Some((w, h, maxi));
+            if !self.ouverte {
+                // Rouverte, l'appli reprend la place de l'overlay.
+                overlay::ask(false);
             }
             self.moteur.live.lock().unwrap().seen = Some(Instant::now());
         }
+        self.ouverte = visible;
         // En revenant sur l'appli : une version plus récente est peut-être arrivée à côté.
         let devant = ctx.input(|i| i.focused);
         if devant && !self.devant {
@@ -3406,7 +3563,7 @@ impl eframe::App for Fenetre {
         }
         let recu = self.arrivee.lock().unwrap().take();
         if let Some(jeux) = recu {
-            self.jeux = jeux;
+            self.trouves = jeux;
             self.charge = false;
             self.fusionner();
             // Le jeu affiché d'abord, les autres ensuite.
@@ -3445,11 +3602,12 @@ impl eframe::App for Fenetre {
                 }
             }
             // Le jeu se lance : la fenêtre s'efface.
-            if self.phase_vue == Phase::Boosting && phase == Phase::Waiting && self.lance && !self.fermeture && !self.mini {
+            if self.phase_vue == Phase::Boosting && phase == Phase::Waiting && self.lance && !self.fermeture && visible {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
             if phase == Phase::Idle {
                 self.parties = history::load();
+                self.effacees = history::older();
                 self.conseils = diagnose();
                 let fin = self.moteur.status.lock().unwrap().ending.take();
                 if let Some(b) = fin {
@@ -3481,7 +3639,7 @@ impl eframe::App for Fenetre {
         if !visible {
             return; // rien à dessiner
         }
-        if !self.mini && self.modale.is_none() {
+        if self.modale.is_none() {
             if let Some(b) = self.attente.take() {
                 self.ouvrir(ctx, Modale::Bilan(Box::new(b)));
             }
@@ -3510,11 +3668,6 @@ impl eframe::App for Fenetre {
         }
 
         let g = self.jeu().cloned().unwrap_or_else(games::none);
-        if self.mini {
-            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| self.petite(ui, &g, phase));
-            self.viser(ctx, phase);
-            return;
-        }
         let bloque = self.modale.is_some();
         // Le même écart sous la barre qu'entre les cartes. À travers le verre, elle a un
         // panneau un peu plus haut qu'elle.
@@ -3537,8 +3690,11 @@ impl eframe::App for Fenetre {
             // pages, même quand on a défilé.
             if let Some(m) = self.message.clone() {
                 Frame::new().inner_margin(Margin { left: 24, right: 24, top: 0, bottom: 0 }).show(ui, |ui| {
-                    if Self::bande(ui, ico::CHECK, &m, "", "OK").1 {
-                        self.message = None;
+                    let retrait = self.retire.as_ref().is_some_and(|r| r.0 == m) && self.moteur.phase() == Phase::Idle;
+                    match Self::bande(ui, ico::CHECK, &m, if retrait { mot("Annuler", "Undo") } else { "" }, "OK") {
+                        (true, _) => self.annuler_retrait(),
+                        (_, true) => self.message = None,
+                        _ => {}
                     }
                 });
             }

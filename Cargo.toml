@@ -1,6 +1,6 @@
 [package]
 name = "plein-regime"
-version = "2.11.0"
+version = "2.15.0"
 edition = "2021"
 description = "Optimise le PC pendant une partie, puis remet tout comme avant."
 

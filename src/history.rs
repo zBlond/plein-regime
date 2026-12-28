@@ -1,14 +1,17 @@
 //! Historique des parties, sur ce PC uniquement.
 
+use std::cell::LazyCell;
+
 use crate::langue::mot;
+use crate::tidy;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{load_json, save_dense, Options, Profile};
 use crate::fps::Score;
-use crate::limits::Limit;
+use crate::limits::{self, Limit};
 use crate::metrics::Parts;
 use crate::trace::Trace;
-use crate::win::Date;
+use crate::win::{self, Date};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -67,24 +70,65 @@ impl Play {
 }
 
 const FILE: &str = "historique.json";
-const KEEP: usize = 400;
+/// Parties gardées. Au-delà, la plus ancienne s'efface.
+const KEEP: usize = 100;
+/// Temps de jeu des parties effacées, pour que les totaux restent justes.
+const OLDER: &str = "temps.json";
 /// Parties dont on garde le déroulé.
 const TRACES: usize = 80;
 
 pub fn load() -> Vec<Play> {
-    load_json(FILE).unwrap_or_default()
+    let mut v: Vec<Play> = load_json(FILE).unwrap_or_default();
+    let total = win::memory().total;
+    let lighten = LazyCell::new(tidy::left);
+    v.iter_mut().for_each(|p| limits::revise(p, total, &|| *lighten));
+    v
+}
+
+/// Numéro du jeu, son nom, son temps en secondes.
+pub type Time = (String, String, u64);
+
+pub fn older() -> Vec<Time> {
+    load_json(OLDER).unwrap_or_default()
+}
+
+fn count(out: &mut Vec<Time>, p: &Play) {
+    match out.iter_mut().find(|o| o.0 == p.id) {
+        Some(o) => o.2 += p.secs,
+        None => out.push((p.id.clone(), p.name.clone(), p.secs)),
+    }
 }
 
 pub fn add(p: Play) -> Vec<Play> {
     let mut v = load();
     v.push(p);
     let extra = v.len().saturating_sub(KEEP);
-    v.drain(..extra);
+    if extra > 0 {
+        let mut gone = older();
+        v.drain(..extra).for_each(|p| count(&mut gone, &p));
+        save_dense(OLDER, &gone);
+    }
     // Le détail d'une vieille partie ne sert plus : le fichier reste petit.
     let old = v.len().saturating_sub(TRACES);
     v[..old].iter_mut().for_each(|p| p.trace = None);
     save_dense(FILE, &v);
     v
+}
+
+/// Efface une partie, et la rend avec sa place pour pouvoir la remettre. Son temps ne compte
+/// plus nulle part.
+pub fn remove(p: &Play) -> Option<(usize, Play)> {
+    let mut v = load();
+    let when = |p: &Play| (day_number(&p.date), p.date.h, p.date.mi, p.secs);
+    let i = v.iter().position(|q| q.id == p.id && when(q) == when(p))?;
+    let gone = v.remove(i);
+    save_dense(FILE, &v).then_some((i, gone))
+}
+
+pub fn put_back(i: usize, p: Play) {
+    let mut v = load();
+    v.insert(i.min(v.len()), p);
+    save_dense(FILE, &v);
 }
 
 /// Numéro du jour depuis le 1er janvier 1970 (un jeudi).
@@ -107,15 +151,10 @@ pub fn last_week(v: &[Play], today: &Date) -> Vec<(&'static str, u64)> {
     (t - 6..=t).map(|d| (weekday(d), v.iter().filter(|p| day_number(&p.date) == d).map(|p| p.secs).sum())).collect()
 }
 
-/// Temps de jeu par jeu, du plus joué au moins joué.
-pub fn by_game(v: &[Play]) -> Vec<(String, String, u64)> {
-    let mut out: Vec<(String, String, u64)> = vec![];
-    for p in v {
-        match out.iter_mut().find(|o| o.0 == p.id) {
-            Some(o) => o.2 += p.secs,
-            None => out.push((p.id.clone(), p.name.clone(), p.secs)),
-        }
-    }
+/// Temps de jeu par jeu, du plus joué au moins joué, parties effacées comprises.
+pub fn by_game(v: &[Play], older: &[Time]) -> Vec<Time> {
+    let mut out = older.to_vec();
+    v.iter().for_each(|p| count(&mut out, p));
     out.sort_by_key(|o| std::cmp::Reverse(o.2));
     out
 }

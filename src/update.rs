@@ -127,8 +127,9 @@ fn tenter() -> Result<Etat, Etat> {
     };
     let f = lire(&texte, CLE).ok_or(Etat::Refusee)?;
     let (v, moi) = (numero(&f.version).ok_or(Etat::Refusee)?, std::env::current_exe().map_err(|_| Etat::Injoignable)?);
-    // Jamais de retour en arrière, même signé.
-    if v <= win::file_version(&moi.to_string_lossy()).unwrap_or(u64::MAX) {
+    // Jamais de retour en arrière, même signé. La version vient du programme lui-même : son
+    // fichier a pu être déplacé pendant qu'il tourne.
+    if v <= numero(env!("CARGO_PKG_VERSION")).unwrap_or(u64::MAX) {
         return Ok(Etat::AJour);
     }
     let attendue: [u8; 32] = hexa(&f.sha256).ok_or(Etat::Refusee)?;
@@ -168,12 +169,39 @@ pub fn intacte(p: &Path) -> bool {
 pub fn ranger(ancienne: &Path, dossier: &str) -> bool {
     let Ok(moi) = std::env::current_exe() else { return false };
     let (Some(d), Some(nom)) = (ancienne.parent(), ancienne.file_name()) else { return false };
-    let notre = nom.to_string_lossy().to_lowercase();
-    if ancienne == moi || moi.parent() != Some(d) || !notre.starts_with("pleinregime") || !notre.ends_with(".exe") {
+    if ancienne == moi || moi.parent() != Some(d) || !est_nous(ancienne) {
         return false;
     }
-    let vers = d.join(dossier).join(nom);
-    !vers.exists() && std::fs::create_dir_all(d.join(dossier)).is_ok() && std::fs::rename(ancienne, vers).is_ok()
+    let range = rangement(d, dossier);
+    let vers = range.join(nom);
+    !vers.exists() && std::fs::create_dir_all(&range).is_ok() && std::fs::rename(ancienne, vers).is_ok()
+}
+
+fn est_nous(p: &Path) -> bool {
+    let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    n.starts_with("pleinregime") && n.ends_with(".exe")
+}
+
+/// Le dossier où d'autres anciennes versions sont déjà rangées : à côté, un cran plus haut, ou
+/// dans un dossier voisin. À défaut, à côté.
+fn rangement(d: &Path, dossier: &str) -> PathBuf {
+    let ici = d.join(dossier);
+    let sert = |p: &PathBuf| std::fs::read_dir(p).is_ok_and(|l| l.flatten().any(|e| est_nous(&e.path())));
+    let voisins = d.parent().and_then(|h| std::fs::read_dir(h).ok()).into_iter().flatten().flatten().map(|e| e.path().join(dossier));
+    let haut = d.parent().map(|h| h.join(dossier));
+    std::iter::once(ici.clone()).chain(haut).chain(voisins).find(sert).unwrap_or(ici)
+}
+
+/// Essai sur de vrais dossiers : `Rendu` et `Travail/Anciennes versions`, côte à côte.
+pub fn rangement_check() -> bool {
+    let t = std::env::temp_dir().join(format!("pleinregime-essai-{}", std::process::id()));
+    let (rendu, vieux, autre) = (t.join("Rendu"), t.join("Travail").join("Vieux"), t.join("Alize").join("Vieux"));
+    let ok = [&rendu, &vieux, &autre].iter().all(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(autre.join("Alize.exe"), b"").is_ok() && {
+        let seul = rangement(&rendu, "Vieux") == rendu.join("Vieux");
+        seul && std::fs::write(vieux.join("PleinRegime-2.0.exe"), b"").is_ok() && rangement(&rendu, "Vieux") == vieux
+    };
+    let _ = std::fs::remove_dir_all(&t);
+    ok
 }
 
 pub fn self_check() -> bool {

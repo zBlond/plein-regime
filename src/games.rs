@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use winreg::enums::*;
 use winreg::RegKey;
 
+use crate::win;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Store {
     Steam,
@@ -63,6 +65,24 @@ struct Scan {
     protected: bool,
 }
 
+fn anticheat(name: &str) -> bool {
+    ANTICHEATS.iter().any(|a| name.contains(a))
+}
+
+/// Dossiers qui rangent plusieurs jeux ou programmes : au-dessus, ce n'est plus le jeu.
+const SHELVES: &[&str] = &[
+    "program files", "program files (x86)", "common", "steamapps", "epic games", "xboxgames", "riot games", "gog games",
+    "ubisoft game launcher", "games", "jeux", "downloads", "téléchargements", "desktop", "bureau", "documents", "local", "roaming",
+];
+
+/// Le programme choisi est souvent au fond du jeu (`Jeu\Binaries\Win64`) et l'anticheat à sa
+/// racine : on regarde aussi dans les dossiers du dessus, sans quitter le jeu.
+fn anticheat_above(folder: &Path) -> bool {
+    folder.ancestors().skip(1).take(4).take_while(|d| d.parent().is_some() && !SHELVES.contains(&file_name(d).to_lowercase().as_str())).any(|d| {
+        std::fs::read_dir(d).is_ok_and(|l| l.flatten().take(2000).any(|e| anticheat(&e.file_name().to_string_lossy().to_lowercase())))
+    })
+}
+
 /// Parcourt le dossier d'un jeu, avec une limite pour rester rapide.
 fn scan(root: &Path) -> Scan {
     let mut out = Scan { exes: vec![], protected: false };
@@ -76,7 +96,7 @@ fn scan(root: &Path) -> Scan {
                 return out;
             }
             let name = e.file_name().to_string_lossy().to_lowercase();
-            if ANTICHEATS.iter().any(|a| name.contains(a)) {
+            if anticheat(&name) {
                 out.protected = true;
             }
             let Ok(t) = e.file_type() else { continue };
@@ -561,6 +581,144 @@ pub fn detect() -> Vec<Game> {
     favourites
 }
 
+/// Un anticheat est-il apparu depuis que ce jeu a été ajouté à la main ?
+pub fn guarded(g: &Game) -> bool {
+    g.protected || Path::new(&g.target).parent().is_some_and(anticheat_above)
+}
+
+/// Essai sur de vrais dossiers : l'anticheat à la racine du jeu, le programme tout au fond.
+pub fn guard_check() -> bool {
+    let t = std::env::temp_dir().join(format!("pleinregime-jeux-{}", std::process::id())).join("Jeux");
+    let deep = |g: &str| t.join(g).join("Nova").join("Binaries").join("Win64");
+    let (with, without) = (deep("Avec"), deep("Sans"));
+    let ok = std::fs::create_dir_all(&with).is_ok()
+        && std::fs::create_dir_all(&without).is_ok()
+        && std::fs::create_dir_all(t.join("Avec").join("EasyAntiCheat")).is_ok()
+        && std::fs::write(with.join("Nova-Win64-Shipping.exe"), b"").is_ok()
+        && std::fs::write(without.join("Nova-Win64-Shipping.exe"), b"").is_ok()
+        && from_exe(&with.join("Nova-Win64-Shipping.exe")).protected
+        && !from_exe(&without.join("Nova-Win64-Shipping.exe")).protected;
+    let _ = std::fs::remove_dir_all(t.parent().unwrap_or(&t));
+    ok
+}
+
+/// Dossiers techniques : ils ne portent pas le nom du jeu.
+const PLUMBING: &[&str] = &[
+    "binaries", "win64", "win32", "win_x64", "win_x86", "x64", "x86", "bin", "bin64", "bin32", "game", "client", "content", "live",
+    "retail", "release", "build", "system", "windowsnoeditor", "windows", "app", "main",
+];
+/// Noms trop vagues, ou ceux du moteur du jeu : ils désigneraient un autre jeu.
+const VAGUE: &[&str] = &[
+    "game", "client", "launcher", "start", "play", "main", "app", "shipping", "application", "unity", "unityplayer", "unrealengine",
+    "bootstrappackagedgame", "electron", "nwjs", "javatmplatform", "godotengine", "gamemaker", "default", "jeu", "lanceur",
+];
+
+/// Un nom qui peut désigner un seul jeu.
+fn telling(name: &str) -> bool {
+    let p = plain(name);
+    p.chars().count() >= 3 && !VAGUE.iter().any(|v| p == *v || p.starts_with("javatm") || p.starts_with("microsoftwindows"))
+}
+
+/// « RocketLeague-Win64-Shipping » devient « Rocket League ».
+fn readable(stem: &str) -> String {
+    let mut s = stem.to_string();
+    for end in ["-shipping", "_shipping", "-win64", "_win64", "win64", "-win32", "_x64", "-x64", "x64", "_x86", "_dx11", "_dx12", "-dx11", "-dx12", "launcher", "client"] {
+        let low = s.to_ascii_lowercase();
+        if low.ends_with(end) && low.len() > end.len() {
+            s.truncate(s.len() - end.len());
+        }
+    }
+    let mut out = String::new();
+    let mut last = ' ';
+    for c in s.chars().map(|c| if matches!(c, '_' | '-' | '.') { ' ' } else { c }) {
+        let word = last.is_lowercase() && c.is_uppercase();
+        let number = last.is_alphabetic() && c.is_ascii_digit();
+        if (word || number) && last != ' ' {
+            out.push(' ');
+        }
+        out.push(c);
+        last = c;
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.is_empty() { stem.to_string() } else { out }
+}
+
+/// Dossiers qui portent le nom du jeu. Celui du dessus n'en fait jamais partie : son nom
+/// peut être personnel.
+fn homes(path: &Path) -> Vec<String> {
+    // Un jeu Unreal est rangé dans `Jeu\Projet\Binaries\Win64` : les deux premiers comptent.
+    let unreal = path.ancestors().skip(1).take(2).any(|d| file_name(d).eq_ignore_ascii_case("binaries"));
+    let home = std::env::var("USERPROFILE").unwrap_or_default().to_lowercase();
+    let folders = path
+        .ancestors()
+        .skip(1)
+        .take_while(|d| d.parent().is_some() && !SHELVES.contains(&file_name(d).to_lowercase().as_str()) && text(d).to_lowercase() != home)
+        .map(file_name)
+        .filter(|n| !PLUMBING.contains(&n.to_lowercase().as_str()))
+        .take(if unreal { 2 } else { 1 });
+    folders.map(|n| readable(&n)).collect()
+}
+
+/// Le nom à afficher : celui que le programme se donne, sinon celui de son fichier ou, s'il
+/// ne dit rien (« launcher »), celui de son dossier.
+fn title(path: &Path) -> String {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let own = win::version_text(&text(path), "ProductName").map(|n| n.replace(['™', '®', '©'], "")).map(|n| n.trim().to_string());
+    // Un nom tout collé, comme « rocketleague », n'apprend rien de plus que le fichier.
+    let file = readable(&stem);
+    own.filter(|n| telling(n) && plain(n) != plain(&stem))
+        .or_else(|| telling(&file).then(|| file.clone()))
+        .or_else(|| homes(path).into_iter().find(|n| telling(n)))
+        .unwrap_or(file)
+}
+
+/// Noms sous lesquels chercher ce jeu, du plus sûr au moins sûr.
+pub fn names(g: &Game) -> Vec<String> {
+    let mut out = vec![g.name.clone()];
+    let path = Path::new(&g.target);
+    if g.store == Store::Other && path.is_file() {
+        out.push(title(path));
+        out.push(readable(&path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
+        out.extend(homes(path));
+    }
+    let mut seen = HashSet::new();
+    out.retain(|n| telling(n) && seen.insert(plain(n)));
+    out
+}
+
+/// Numéro Steam laissé par le jeu à côté de son programme. 480 est celui des essais.
+pub fn steam_number(g: &Game) -> Option<String> {
+    let path = Path::new(&g.target);
+    if !path.is_file() {
+        return None;
+    }
+    let near = path.ancestors().skip(1).take(4).take_while(|d| d.parent().is_some() && !SHELVES.contains(&file_name(d).to_lowercase().as_str()));
+    let id = near.filter_map(|d| std::fs::read_to_string(d.join("steam_appid.txt")).ok()).next()?;
+    let id = id.trim().to_string();
+    ((2..=9).contains(&id.len()) && id != "480" && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+/// Le même titre, à la casse, aux espaces et aux symboles près. « ELDEN RING NIGHTREIGN » n'est
+/// pas « ELDEN RING ».
+pub fn same_title(a: &str, b: &str) -> bool {
+    let (a, b) = (plain(a), plain(b));
+    !a.is_empty() && a == b
+}
+
+pub fn names_check() -> bool {
+    readable("RocketLeague-Win64-Shipping") == "Rocket League"
+        && readable("Cyberpunk2077") == "Cyberpunk 2077"
+        && readable("FortniteClient-Win64-Shipping") == "Fortnite"
+        && readable("eldenring") == "eldenring"
+        && readable("Client-Win64-Shipping") == "Client"
+        && !telling("Client")
+        && !telling("Java(TM) Platform SE 8")
+        && !telling("b1")
+        && telling("Hades II")
+        && same_title("ELDEN RING™", "eldenring")
+        && !same_title("ELDEN RING NIGHTREIGN", "Elden Ring")
+}
+
 /// Jeu ajouté à la main à partir de son programme.
 pub fn from_exe(path: &Path) -> Game {
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -576,12 +734,14 @@ pub fn from_exe(path: &Path) -> Game {
         g.protected = false;
     } else {
         g.hero = local_art(folder);
+        g.protected |= anticheat_above(folder);
     }
     g.processes.retain(|p| !p.eq_ignore_ascii_case(&own));
     g.processes.insert(0, own);
     g.main_exes.insert(0, text(path));
     g.main_exes.dedup();
     g.custom = true;
+    g.name = title(path);
     g
 }
 

@@ -55,7 +55,7 @@ fn main() {
             limits::self_check(), laptop::self_check(), tidy::self_check(), upscale::self_check(), ram::self_check(),
             art::self_check(), win::page_file_check()
         );
-        println!("saccades: {} déroulé: {} mise à jour: {}", fps::hitch_check(), trace::self_check(), pleinregime::update::self_check());
+        println!("saccades: {} déroulé: {} mise à jour: {} rangement: {} anticheat: {} noms: {} famille: {}", fps::hitch_check(), trace::self_check(), pleinregime::update::self_check(), pleinregime::update::rangement_check(), games::guard_check(), games::names_check(), win::family_check());
         println!("pc: {:?} portable {} geste {:?} pages lues {:?}", laptop::model(), win::is_laptop(), laptop::tip(), win::pages_read());
         println!("carte: {:?} écrans: {}", metrics::card(), win::screen_count());
         println!("images par seconde: {:?}", fps::Fps::start(vec![1]).map(|f| f.score()));
@@ -69,13 +69,22 @@ fn main() {
         return;
     }
     if arg == "compteur" {
-        // Le compteur avec toutes ses mesures : bleu, vert, rouge, opacité dans compteur.bin.
+        // L'overlay avec toutes ses mesures : bleu, vert, rouge, opacité dans compteur.bin.
         use pleinregime::overlay::{picture, Measure, Reading, Shown};
-        let v = [74, 88, 91, 63, 97];
-        let shown = Measure::ALL.into_iter().zip(v).map(|(what, value)| Shown { what, value, alert: what == Measure::Heat }).collect();
-        let (px, w, h) = picture(&Reading { shown, ..Default::default() }, 1.5).unwrap();
+        let v: Vec<u32> = std::env::args().skip(2).filter_map(|a| a.parse().ok()).collect();
+        let shown = Measure::ALL.into_iter().zip(v).map(|(what, value)| Shown { what, value, alert: what == Measure::Heat && value > 84 }).collect();
+        let (px, w, h) = picture(&Reading { shown, ..Default::default() }, 3.0, std::env::args().any(|a| a == "libre")).unwrap();
         std::fs::write("compteur.bin", px).unwrap();
         println!("{w}x{h}");
+        return;
+    }
+    if arg == "ajout" {
+        // Ce que l'appli retient d'un programme ajouté à la main.
+        for p in std::env::args().skip(2) {
+            let g = games::from_exe(std::path::Path::new(&p));
+            println!("{:?} numéro {:?}", games::names(&g), games::steam_number(&g));
+            println!("{}", serde_json::to_string(&g).unwrap());
+        }
         return;
     }
     if arg == "techniques" {

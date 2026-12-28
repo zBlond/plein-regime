@@ -2,15 +2,17 @@
 //!
 //! Celle du PC d'abord : Steam et certains jeux en livrent une. Sinon, on prend une
 //! fois pour toutes l'image officielle, celle de la page du jeu dans le Microsoft
-//! Store ou sur Steam, et on la garde. L'appli n'utilise Internet que pour ça et pour ses mises à jour.
+//! Store ou sur Steam, et on la garde. Un jeu ajouté à la main est cherché sur Steam par
+//! son nom. L'appli n'utilise Internet que pour ça et pour ses mises à jour.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use image::imageops::{self, FilterType};
 use serde_json::Value;
 
 use crate::config::{data_dir, log};
-use crate::games::Game;
+use crate::games::{self, Game, Store};
 use crate::win;
 
 /// Fiche du jeu dans le Microsoft Store.
@@ -27,7 +29,19 @@ pub fn wide(w: u32, h: u32) -> bool {
 
 fn file(g: &Game) -> PathBuf {
     let name: String = g.id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(60).collect();
-    data_dir().join("images").join(format!("{name}.jpg"))
+    // Un jeu ajouté à la main a son chemin pour nom, coupé ici : sans empreinte, deux jeux
+    // rangés au même endroit se partageraient une image.
+    let tail = if g.id.chars().count() > 60 { format!("-{:08x}", g.id.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))) } else { String::new() };
+    data_dir().join("images").join(format!("{name}{tail}.jpg"))
+}
+
+/// Durée pendant laquelle on ne redemande pas une image que Steam n'a pas.
+const PATIENCE: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Steam n'avait rien il y a peu.
+fn known_missing(g: &Game) -> bool {
+    let age = std::fs::metadata(file(g).with_extension("rien")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    age.is_some_and(|a| a < PATIENCE)
 }
 
 /// Image déjà téléchargée. Vide s'il n'y en a pas.
@@ -38,11 +52,20 @@ pub fn kept(g: &Game) -> String {
 
 /// Télécharge l'image officielle du jeu. Vrai si une nouvelle image est prête.
 pub fn fetch(g: &Game) -> bool {
-    if !kept(g).is_empty() {
+    if !kept(g).is_empty() || known_missing(g) {
         return false;
     }
-    let Some(picture) = official(g) else { return false };
     let f = file(g);
+    let picture = match official(g).map_or_else(|| search(g), |p| Search::Found(Box::new(p))) {
+        Search::Found(p) => p,
+        Search::Nothing => {
+            let _ = std::fs::create_dir_all(f.parent().unwrap_or(&f));
+            let _ = std::fs::write(f.with_extension("rien"), b"");
+            log(&format!("image de {} : rien à ce nom sur Steam", g.name));
+            return false;
+        }
+        Search::Unreachable => return false,
+    };
     let _ = std::fs::create_dir_all(f.parent().unwrap_or(&f));
     // À côté d'abord : une coupure ne doit pas laisser une moitié d'image.
     let part = f.with_extension("part");
@@ -78,7 +101,50 @@ fn official(g: &Game) -> Option<image::RgbImage> {
         return from_store(&page(&url)?).iter().take(3).find_map(|u| picture(u));
     }
     let own = g.id.strip_prefix("steam:").or_else(|| g.target.strip_prefix("steam://rungameid/"));
-    let id = own.or_else(|| STEAM.iter().find(|s| s.0 == g.id).map(|s| s.1))?;
+    steam_picture(own.or_else(|| STEAM.iter().find(|s| s.0 == g.id).map(|s| s.1))?)
+}
+
+enum Search {
+    Found(Box<image::RgbImage>),
+    /// Steam a répondu, et n'a pas ce jeu.
+    Nothing,
+    Unreachable,
+}
+
+/// Jeu d'Epic ou ajouté à la main : on cherche son nom sur Steam. Seul un titre identique
+/// compte : la recherche rend aussi les suites, les extensions et les jeux voisins.
+fn search(g: &Game) -> Search {
+    if !g.found() || !(g.custom || g.store == Store::Epic) {
+        return Search::Unreachable;
+    }
+    if let Some(p) = games::steam_number(g).and_then(|id| steam_picture(&id)) {
+        return Search::Found(Box::new(p));
+    }
+    let mut answered = true;
+    for name in games::names(g).iter().take(4) {
+        let term: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let url = format!("https://store.steampowered.com/api/storesearch/?term={term}&l=english&cc=US");
+        let Some(v) = win::download(&site(&url), 1 << 20).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+            answered = false;
+            continue;
+        };
+        let Some(id) = pick(&v, name) else { continue };
+        // Trouvé, mais l'image n'est pas venue : à redemander la prochaine fois.
+        return steam_picture(&id).map_or(Search::Unreachable, |p| Search::Found(Box::new(p)));
+    }
+    if answered { Search::Nothing } else { Search::Unreachable }
+}
+
+/// Le jeu qui porte exactement ce nom dans une réponse de Steam.
+fn pick(v: &Value, name: &str) -> Option<String> {
+    let l = v["items"].as_array()?;
+    let one = l.iter().find(|i| i["type"] == "app" && i["name"].as_str().is_some_and(|n| games::same_title(n, name)))?;
+    one["id"].as_u64().map(|id| id.to_string())
+}
+
+/// Grande image d'un jeu Steam, d'après son numéro.
+fn steam_picture(id: &str) -> Option<image::RgbImage> {
+    let page = |url: &str| -> Option<Value> { serde_json::from_slice(&win::download(&site(url), 4 << 20)?).ok() };
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -122,11 +188,15 @@ pub fn self_check() -> bool {
     )
     .unwrap_or_default();
     let s: Value = serde_json::from_str(r#"{"42":{"data":{"screenshots":[{"path_full":"https://shared.akamai.steamstatic.com/x/ss.1920x1080.jpg?t=1"}]}}}"#).unwrap_or_default();
+    // Une vraie réponse de Steam, dans le désordre : la suite d'abord.
+    let t: Value = serde_json::from_str(r#"{"total":2,"items":[{"type":"app","name":"ELDEN RING NIGHTREIGN","id":2622380},{"type":"app","name":"ELDEN RING","id":1245620}]}"#).unwrap_or_default();
     from_store(&v) == [
         "https://store-images.s-microsoft.com/image/c?w=1600&h=900&q=90",
         "https://store-images.s-microsoft.com/image/b?w=1600&h=900&q=90",
     ] && from_steam(&s, "42").as_deref() == Some("https://shared.akamai.steamstatic.com/x/ss.1920x1080.jpg?t=1")
         && from_steam(&s, "43").is_none()
+        && pick(&t, "elden ring").as_deref() == Some("1245620")
+        && pick(&t, "Elden").is_none()
         && wide(1920, 1080)
         && !wide(600, 900)
 }

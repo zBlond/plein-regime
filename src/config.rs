@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::games::Game;
 use crate::langue::Langue;
-use crate::overlay::{Corner, Measure};
+use crate::apps;
+use crate::overlay::{self, Corner, Measure};
 use crate::win;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -95,6 +96,8 @@ pub struct Config {
 
     pub selected: String,
     pub custom_games: Vec<Game>,
+    /// Jeux trouvés que l'utilisateur a retirés de la liste.
+    pub hidden_games: BTreeSet<String>,
     pub profiles: BTreeMap<String, Profile>,
     pub custom_apps: Vec<CustomApp>,
     pub accent: Accent,
@@ -118,10 +121,14 @@ pub struct Config {
     pub tray: bool,
     /// Il a déjà été dit où elle se range.
     pub tray_told: bool,
-    /// Compteur par-dessus le jeu, et son coin de l'écran.
-    pub counter: bool,
+    /// Overlay affiché de lui-même pendant les parties.
+    pub overlay: bool,
+    /// Autorisé aussi sur Valorant. Jamais sans que l'utilisateur l'ait demandé : son
+    /// anticheat peut bloquer tout le PC.
+    pub overlay_valorant: bool,
+    /// Son coin de l'écran, sa taille et ce qu'il montre.
     pub corner: Corner,
-    /// Ce que montrent le compteur et la petite fenêtre.
+    pub overlay_scale: u32,
     pub shown: BTreeSet<Measure>,
     /// Cherche les nouvelles versions sur GitHub, hors des parties.
     pub updates: bool,
@@ -155,6 +162,7 @@ impl Default for Config {
             resolution: None,
             selected: String::new(),
             custom_games: vec![],
+            hidden_games: BTreeSet::new(),
             profiles: BTreeMap::new(),
             custom_apps: vec![],
             accent: Accent::Game,
@@ -169,8 +177,10 @@ impl Default for Config {
             shortcut: None,
             tray: true,
             tray_told: false,
-            counter: false,
+            overlay: true,
+            overlay_valorant: false,
             corner: Corner::default(),
+            overlay_scale: 100,
             shown: BTreeSet::from([Measure::Fps, Measure::Heat, Measure::Memory]),
             updates: true,
             previous: None,
@@ -184,7 +194,19 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Config {
-        load_json("reglages.json").unwrap_or_default()
+        let mut c: Config = load_json("reglages.json").unwrap_or_default();
+        // Une appli ajoutée à la main, arrivée depuis dans la liste, n'y est pas deux fois.
+        c.custom_apps.retain(|a| !apps::known(&a.exe));
+        // La taille de l'overlay avait trois crans avant la 2.14.
+        let v: serde_json::Value = load_json("reglages.json").unwrap_or_default();
+        if v.get("overlay_scale").is_none() {
+            c.overlay_scale = match v["overlay_size"].as_str() {
+                Some("Large") => 130,
+                _ => 100,
+            };
+        }
+        c.overlay_scale = c.overlay_scale.clamp(*overlay::SIZES.start(), *overlay::SIZES.end());
+        c
     }
     pub fn save(&self) {
         save_json("reglages.json", self);

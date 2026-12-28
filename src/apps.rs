@@ -50,7 +50,9 @@ const BROWSERS: &[(&str, &str, &str)] = &[
 const OTHERS: &[(&str, &str, &[&str], &str)] = &[
     ("discord", "Discord", &["Discord.exe"], "--start-minimized"),
     ("steam", "Steam", &["steam.exe", "steamwebhelper.exe"], "-silent"),
-    ("epic", "Epic Games", &["EpicGamesLauncher.exe", "EpicWebHelper.exe"], "-silent"),
+    // Sans « EpicWebHelper.exe » : beaucoup de jeux Unreal, dont Valorant, lancent le leur pour
+    // leurs pages web. Celui d'Epic s'arrête avec lui.
+    ("epic", "Epic Games", &["EpicGamesLauncher.exe"], "-silent"),
     ("ea", "EA app", &["EADesktop.exe"], ""),
     ("ubisoft", "Ubisoft Connect", &["upc.exe", "UbisoftConnect.exe"], ""),
     ("battlenet", "Battle.net", &["Battle.net.exe"], ""),
@@ -65,12 +67,14 @@ const OTHERS: &[(&str, &str, &[&str], &str)] = &[
     ("whatsapp", "WhatsApp", &["WhatsApp.exe", "WhatsApp.Root.exe"], ""),
     ("telegram", "Telegram", &["Telegram.exe"], ""),
     ("phone", "Mobile connecté", &["PhoneExperienceHost.exe"], ""),
-    ("wallpaper", "Wallpaper Engine", &["wallpaper64.exe", "wallpaper32.exe"], ""),
+    ("wallpaper", "Wallpaper Engine", &["wallpaper64.exe", "wallpaper32.exe", "wallpaperui.exe"], ""),
     ("lively", "Lively Wallpaper", &["Lively.exe", "livelywpf.exe"], ""),
     ("ollama", "Ollama", &["ollama app.exe", "ollama.exe"], ""),
     ("claude", "Claude", &["claude.exe"], ""),
     // Le dernier est un service : il tourne sans fenêtre, et garde plusieurs centaines de Mo.
     ("ccleaner", "CCleaner", &["CCleaner64.exe", "CCleaner.exe", "CCleaner_service.exe"], "/MONITOR"),
+    // Garde ses captures en mémoire : jusqu'à 250 Mo sans fenêtre ouverte.
+    ("capture", "Outil Capture", &["SnippingTool.exe"], ""),
     ("widgets", "Widgets Windows", &["Widgets.exe"], ""),
     ("adobe", "Adobe Creative Cloud", &["Creative Cloud.exe"], ""),
 ];
@@ -124,24 +128,30 @@ pub fn catalog(custom: &[CustomApp]) -> Vec<App> {
     b.chain(o).chain(c).collect()
 }
 
+/// Déjà dans la liste d'origine.
+pub fn known(exe: &str) -> bool {
+    OTHERS.iter().flat_map(|o| o.2).chain(BROWSERS.iter().map(|b| &b.2)).any(|n| n.eq_ignore_ascii_case(exe))
+}
+
 pub fn closes(p: &Profile, a: &App) -> bool {
     a.close_by_default != p.flipped_apps.contains(&a.key)
 }
 
 /// Programmes sans fenêtre à eux, qui gardent de la mémoire pendant une partie : pages
-/// web cachées de Steam ou d'Epic, menu Démarrer, recherche, widgets, barre Xbox…
-/// On ne les ferme pas : on dit seulement à Windows que le jeu passe avant eux.
+/// web cachées de Steam, menu Démarrer, recherche, widgets, barre Xbox… On ne les ferme
+/// pas : on dit seulement à Windows que le jeu passe avant eux. Ceux que le jeu a lancés
+/// lui-même font partie de lui (`win::family`) : on n'y touche pas.
 pub const HELPERS: &[&str] = &[
-    "steamwebhelper.exe", "EpicWebHelper.exe", "EpicGamesLauncher.exe", "msedgewebview2.exe", "SearchHost.exe",
+    "steamwebhelper.exe", "EpicGamesLauncher.exe", "msedgewebview2.exe", "SearchHost.exe",
     "StartMenuExperienceHost.exe", "ShellExperienceHost.exe", "PhoneExperienceHost.exe", "CrossDeviceService.exe",
     "CrossDeviceResume.exe", "Widgets.exe", "WidgetService.exe", "WidgetBoard.exe", "GameBar.exe", "GameBarFTServer.exe",
     "XboxPcAppFT.exe", "XboxPcTray.exe", "SystemSettings.exe", "Copilot.exe", "M365Copilot.exe", "olk.exe",
     "Microsoft.SharePoint.exe", "OfficeClickToRun.exe", "backgroundTaskHost.exe", "RuntimeBroker.exe", "CompPkgSrv.exe",
 ];
 
-/// Programmes dont dépend Windows, un anticheat ou cette appli : jamais proposés.
+/// Programmes dont dépend Windows, un jeu, un anticheat ou cette appli : jamais proposés.
 const FORBIDDEN: &[&str] = &[
-    "explorer", "dwm", "applicationframehost", "systemsettings", "textinputhost", "shellexperiencehost",
+    "epicwebhelper", "unrealcefsubprocess", "explorer", "dwm", "applicationframehost", "systemsettings", "textinputhost", "shellexperiencehost",
     "startmenuexperiencehost", "searchhost", "searchapp", "lockapp", "taskmgr", "csrss", "winlogon", "services", "lsass",
     "svchost", "pleinregime", "vgtray", "vgc", "easyanticheat", "beservice", "nvcontainer", "nvidia", "radeonsoftware",
     "conhost", "sihost", "ctfmon", "securityhealth", "mmc", "consent", "claude", "powershell", "windowsterminal", "cmd",
@@ -176,6 +186,10 @@ pub struct Running {
     pub pids: Vec<u32>,
 }
 
+/// Claude fait travailler une petite machine virtuelle, comptée à part par Windows. Elle
+/// s'arrête avec lui. Celle de Linux (WSL) porte un autre nom.
+const CLAUDE_VM: &str = "vmmem";
+
 /// Applis de la liste ouvertes en ce moment, les plus gourmandes d'abord.
 pub fn running(list: &[App], usage: &[Usage]) -> Vec<Running> {
     let mut v: Vec<Running> = list
@@ -185,7 +199,7 @@ pub fn running(list: &[App], usage: &[Usage]) -> Vec<Running> {
             (!mine.is_empty()).then(|| Running {
                 key: a.key.clone(),
                 label: a.label.clone(),
-                memory: mine.iter().map(|u| u.mem).sum(),
+                memory: mine.iter().map(|u| u.mem).sum::<u64>() + usage.iter().filter(|u| a.key == "claude" && u.name.eq_ignore_ascii_case(CLAUDE_VM)).map(|u| u.mem).sum::<u64>(),
                 pids: mine.iter().map(|u| u.pid).collect(),
             })
         })

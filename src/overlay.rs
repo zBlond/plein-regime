@@ -1,15 +1,17 @@
-//! Compteur affiché par-dessus le jeu, avec les mesures choisies.
+//! Overlay : les mesures choisies, dans un coin de l'écran.
 //!
-//! C'est une fenêtre à part, transparente aux clics. Rien n'est ajouté au jeu, son
-//! programme n'est ni ouvert ni lu : on regarde seulement s'il est au premier plan.
+//! C'est une fenêtre à part, posée au-dessus. Rien n'est ajouté au jeu, son programme n'est
+//! ni ouvert ni lu : on regarde seulement s'il est au premier plan. Pendant qu'on joue, la
+//! souris passe au travers. Hors du jeu, un clic dessus rouvre l'appli.
 
 use crate::langue::mot;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::ops::RangeInclusive;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use windows_sys::Win32::Foundation::*;
@@ -17,8 +19,9 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::theme::{ONEST_500, ONEST_700};
-use crate::win::wide;
+use crate::theme::{LUCIDE, ONEST_500, ONEST_700};
+use crate::win::{self, wide};
+use crate::{ico, tray};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Corner {
@@ -29,7 +32,28 @@ pub enum Corner {
     BottomRight,
 }
 
-/// Mesures que le compteur et la petite fenêtre peuvent montrer, dans l'ordre d'affichage.
+impl Corner {
+    pub const ALL: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Corner::TopLeft => mot("En haut à gauche", "Top left"),
+            Corner::TopRight => mot("En haut à droite", "Top right"),
+            Corner::BottomLeft => mot("En bas à gauche", "Bottom left"),
+            Corner::BottomRight => mot("En bas à droite", "Bottom right"),
+        }
+    }
+}
+
+/// Taille de l'overlay, en pour cent.
+pub const SIZES: RangeInclusive<u32> = 100..=200;
+
+/// Échelle du dessin sur un écran haut de `h` : l'overlay y prend toujours la même place.
+pub fn scale(h: f32, percent: u32) -> f32 {
+    (h / 1080.0).clamp(0.8, 2.5) * percent as f32 / 100.0
+}
+
+/// Mesures que l'overlay peut montrer, dans l'ordre d'affichage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Measure {
     Fps,
@@ -61,11 +85,22 @@ pub struct Shown {
     pub alert: bool,
 }
 
-/// Ce que le compteur affiche. Une mesure absente n'a pas de place.
+/// Ce que l'overlay affiche. Une mesure absente n'a pas de place.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reading {
     pub shown: Vec<Shown>,
     pub corner: Corner,
+    pub percent: u32,
+}
+
+/// L'appli est réduite en overlay : il se montre partout, plus seulement dans le jeu.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+pub fn ask(on: bool) {
+    ASKED.store(on, Ordering::Relaxed);
+}
+pub fn asked() -> bool {
+    ASKED.load(Ordering::Relaxed)
 }
 
 #[derive(Default)]
@@ -74,15 +109,15 @@ struct Shared {
     pids: Vec<u32>,
 }
 
-/// Compteur en marche. Il disparaît quand on le lâche.
-pub struct Counter {
+/// Overlay en marche. Il disparaît quand on le lâche.
+pub struct Overlay {
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
 }
 
-impl Counter {
-    pub fn start() -> Counter {
-        let c = Counter { shared: Default::default(), stop: Default::default() };
+impl Overlay {
+    pub fn start() -> Overlay {
+        let c = Overlay { shared: Default::default(), stop: Default::default() };
         let (s, stop) = (c.shared.clone(), c.stop.clone());
         std::thread::spawn(move || unsafe { run(&s, &stop) });
         c
@@ -95,68 +130,145 @@ impl Counter {
     }
 }
 
-impl Drop for Counter {
+impl Drop for Overlay {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
 
+/// Hors du jeu, un clic rouvre l'appli. L'overlay ne prend jamais la main pour autant.
+unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_LBUTTONUP => {
+            tray::order(tray::Order::Open);
+            0
+        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
 unsafe fn run(shared: &Mutex<Shared>, stop: &AtomicBool) {
-    let class = wide("PleinRegimeCompteur");
+    let class = wide("PleinRegimeOverlay");
     let me = GetModuleHandleW(null());
-    let c = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: me, lpszClassName: class.as_ptr(), ..zeroed() };
+    let c = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: me, hCursor: LoadCursorW(null_mut(), IDC_HAND), lpszClassName: class.as_ptr(), ..zeroed() };
     RegisterClassW(&c);
     let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let w = CreateWindowExW(style, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), me, null());
     if w.is_null() {
         return;
     }
-    let mut drawn: Option<(Reading, RECT)> = None;
+    let mut drawn: Option<(Reading, Spot)> = None;
+    // Écran du jeu : en sortant du jeu, l'overlay reste sur le même.
+    let mut home: HMONITOR = null_mut();
     while !stop.load(Ordering::Relaxed) {
-        let mut m: MSG = zeroed();
-        while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
-            DispatchMessageW(&m);
-        }
         let (r, pids) = {
             let s = shared.lock().unwrap_or_else(|e| e.into_inner());
             (s.reading.clone(), s.pids.clone())
         };
-        // Seulement par-dessus le jeu : ni sur le Bureau, ni sur une autre appli.
-        let front = GetForegroundWindow();
-        let mut pid = 0;
-        GetWindowThreadProcessId(front, &mut pid);
-        if r.shown.is_empty() || !pids.contains(&pid) || IsIconic(front) != 0 {
-            if drawn.take().is_some() {
-                ShowWindow(w, SW_HIDE);
-            }
-        } else if let Some(screen) = screen_of(front) {
-            let now = Some((r.clone(), screen));
-            if now.as_ref().map(|d| (&d.0, area(&d.1))) != drawn.as_ref().map(|d| (&d.0, area(&d.1))) {
-                let k = ((screen.bottom - screen.top) as f32 / 1080.0).clamp(0.8, 2.5);
-                if let Some((px, cw, ch)) = picture(&r, k) {
-                    place(w, &px, cw, ch, &r.corner, &screen, (14.0 * k) as i32);
+        match spot(&pids, &mut home) {
+            None => {
+                if drawn.take().is_some() {
+                    ShowWindow(w, SW_HIDE);
                 }
-                drawn = now;
             }
-            // Un jeu peut repasser devant tout seul : on se remet au-dessus, sans prendre la main.
-            SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            // En jeu, rien à montrer tant qu'aucune mesure n'est arrivée.
+            Some(s) if !s.free && r.shown.is_empty() => {
+                if drawn.take().is_some() {
+                    ShowWindow(w, SW_HIDE);
+                }
+            }
+            Some(s) => {
+                let now = Some((r.clone(), s));
+                if now != drawn {
+                    let k = scale(s.height, r.percent);
+                    if let Some((px, cw, ch)) = picture(&r, k, s.free) {
+                        // La souris traverse l'overlay pendant qu'on joue : jamais de clic perdu.
+                        SetWindowLongPtrW(w, GWL_EXSTYLE, if s.free { style & !WS_EX_TRANSPARENT } else { style } as isize);
+                        place(w, &px, cw, ch, &r.corner, &s, (14.0 * k) as i32);
+                    }
+                    drawn = now;
+                }
+                // Un jeu peut repasser devant tout seul : on se remet au-dessus, sans prendre la main.
+                SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
         }
-        std::thread::sleep(Duration::from_millis(400));
+        // Un clic est entendu tout de suite ; le reste, un tour de temps en temps.
+        let next = Instant::now() + Duration::from_millis(400);
+        loop {
+            let mut m: MSG = zeroed();
+            while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&m);
+            }
+            let left = next.saturating_duration_since(Instant::now()).as_millis() as u32;
+            if left == 0 {
+                break;
+            }
+            MsgWaitForMultipleObjects(0, null(), 0, left, QS_ALLINPUT);
+        }
     }
     DestroyWindow(w);
 }
 
-fn area(r: &RECT) -> [i32; 4] {
+/// Où poser l'overlay : bords à respecter, hauteur de l'écran, et s'il se clique.
+#[derive(Clone, Copy, PartialEq)]
+struct Spot {
+    area: [i32; 4],
+    height: f32,
+    free: bool,
+}
+
+/// Par-dessus le jeu, ou n'importe où quand l'appli est réduite. Jamais quand sa grande
+/// fenêtre est ouverte : elle dit déjà tout.
+unsafe fn spot(pids: &[u32], home: &mut HMONITOR) -> Option<Spot> {
+    let front = GetForegroundWindow();
+    let mut pid = 0;
+    GetWindowThreadProcessId(front, &mut pid);
+    let info = |m: HMONITOR| {
+        let mut i: MONITORINFO = zeroed();
+        i.cbSize = size_of::<MONITORINFO>() as u32;
+        (GetMonitorInfoW(m, &mut i) != 0).then_some(i)
+    };
+    let mine = |i: &MONITORINFO, free: bool| {
+        let height = (i.rcMonitor.bottom - i.rcMonitor.top) as f32;
+        let mut area = edges(if free { &i.rcWork } else { &i.rcMonitor });
+        if free {
+            // Sous la barre de titre des fenêtres agrandies : leurs boutons restent libres.
+            area[1] += (32.0 * height / 1080.0) as i32;
+        }
+        Some(Spot { area, height, free })
+    };
+    if pids.contains(&pid) && IsIconic(front) == 0 {
+        *home = MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST);
+        return mine(&info(*home)?, false);
+    }
+    if win::open(crate::ui::TITRE) {
+        return None;
+    }
+    // Certains jeux s'affichent sous le nom d'un autre programme : tout ce qui remplit
+    // l'écran est traité comme un jeu.
+    let there = MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST);
+    if let Some(i) = info(there).filter(|i| fills(front, &i.rcMonitor)) {
+        return mine(&i, false);
+    }
+    let i = info(*home).or_else(|| info(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)))?;
+    mine(&i, true)
+}
+
+/// Cette fenêtre remplit-elle l'écran ? Le Bureau, lui, ne compte pas.
+unsafe fn fills(w: HWND, screen: &RECT) -> bool {
+    let mut name = [0u16; 32];
+    let n = GetClassNameW(w, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+    let mut r: RECT = zeroed();
+    let desk = matches!(String::from_utf16_lossy(&name[..n]).as_str(), "" | "Progman" | "WorkerW" | "Shell_TrayWnd");
+    !desk && GetWindowRect(w, &mut r) != 0 && r.left <= screen.left && r.top <= screen.top && r.right >= screen.right && r.bottom >= screen.bottom && IsZoomed(w) == 0
+}
+
+fn edges(r: &RECT) -> [i32; 4] {
     [r.left, r.top, r.right, r.bottom]
 }
 
-unsafe fn screen_of(w: HWND) -> Option<RECT> {
-    let mut i: MONITORINFO = zeroed();
-    i.cbSize = size_of::<MONITORINFO>() as u32;
-    (GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut i) != 0).then_some(i.rcMonitor)
-}
-
-unsafe fn place(w: HWND, px: &[u8], cw: i32, ch: i32, corner: &Corner, s: &RECT, gap: i32) {
+unsafe fn place(w: HWND, px: &[u8], cw: i32, ch: i32, corner: &Corner, s: &Spot, gap: i32) {
     let screen = GetDC(null_mut());
     let d = CreateCompatibleDC(screen);
     let mut bi: BITMAPINFO = zeroed();
@@ -174,8 +286,8 @@ unsafe fn place(w: HWND, px: &[u8], cw: i32, ch: i32, corner: &Corner, s: &RECT,
         let left = matches!(corner, Corner::TopLeft | Corner::BottomLeft);
         let top = matches!(corner, Corner::TopLeft | Corner::TopRight);
         let at = POINT {
-            x: if left { s.left + gap } else { s.right - gap - cw },
-            y: if top { s.top + gap } else { s.bottom - gap - ch },
+            x: if left { s.area[0] + gap } else { s.area[2] - gap - cw },
+            y: if top { s.area[1] + gap } else { s.area[3] - gap - ch },
         };
         let (size, from) = (SIZE { cx: cw, cy: ch }, POINT { x: 0, y: 0 });
         let mix = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
@@ -189,7 +301,7 @@ unsafe fn place(w: HWND, px: &[u8], cw: i32, ch: i32, corner: &Corner, s: &RECT,
     ReleaseDC(null_mut(), screen);
 }
 
-/// Texte posé lettre par lettre. Les chiffres ont tous la même largeur : le compteur ne
+/// Texte posé lettre par lettre. Les chiffres ont tous la même largeur : l'overlay ne
 /// tremble pas quand un nombre change.
 struct Pen<'a> {
     font: FontRef<'a>,
@@ -245,8 +357,15 @@ impl Canvas {
     }
 }
 
-/// Dessine le compteur : ses points, sa largeur et sa hauteur.
-pub fn picture(r: &Reading, k: f32) -> Option<(Vec<u8>, i32, i32)> {
+/// Mesures par ligne : trois tiennent sur une seule, au-delà il y en a deux, la première
+/// étant la plus remplie.
+fn per_line(n: usize) -> usize {
+    if n > 3 { n.div_ceil(2) } else { n.max(1) }
+}
+
+/// Dessine l'overlay : ses points, sa largeur et sa hauteur. `free` : hors du jeu, il se
+/// termine par le bouton qui rouvre l'appli.
+pub fn picture(r: &Reading, k: f32, free: bool) -> Option<(Vec<u8>, i32, i32)> {
     const WHITE: [f32; 3] = [245.0, 246.0, 248.0];
     const SOFT: [f32; 3] = [196.0, 199.0, 206.0];
     const ALERT: [f32; 3] = [255.0, 138.0, 122.0];
@@ -261,37 +380,64 @@ pub fn picture(r: &Reading, k: f32) -> Option<(Vec<u8>, i32, i32)> {
         };
         (format!("{}{unit}", s.value), word, if s.alert { ALERT } else { WHITE })
     };
-    let parts: Vec<(String, &str, [f32; 3])> = r.shown.iter().map(part).collect();
+    let mut parts: Vec<(String, &str, [f32; 3])> = r.shown.iter().map(part).collect();
+    if parts.is_empty() {
+        parts.push((crate::ui::TITRE.into(), "", WHITE));
+    }
+    if parts.len() == 5 {
+        // La température, la plus courte, ferme la première ligne : rien ne reste vide dessous.
+        parts.swap(1, 2);
+    }
     let (pad, gap, near) = (15.0 * k, 18.0 * k, 5.0 * k);
     let one = |p: &(String, &str, [f32; 3])| big.width(&p.0) + if p.1.is_empty() { 0.0 } else { near + small.width(p.1) };
-    let w = (2.0 * pad + parts.iter().map(one).sum::<f32>() + gap * parts.len().saturating_sub(1) as f32).ceil();
-    let h = (34.0 * k).round();
+    // Sur deux lignes, les mesures sont rangées en colonnes.
+    let (row, step) = ((34.0 * k).round(), (23.0 * k).round());
+    let per = per_line(parts.len());
+    let h = row + step * (parts.len().div_ceil(per) - 1) as f32;
+    let columns: Vec<f32> = (0..per).map(|c| parts.iter().skip(c).step_by(per).map(one).fold(0.0, f32::max)).collect();
+    let button = if free { row - 2.0 * k } else { 0.0 };
+    let w = (2.0 * pad + columns.iter().sum::<f32>() + gap * (per - 1) as f32 + button).ceil();
     let mut c = Canvas { px: vec![0; (w * h) as usize * 4], w: w as i32, h: h as i32 };
-    // Le même verre fumé que les cartes de l'appli, avec son bord clair.
-    let radius = h / 2.0;
+    // Le même verre fumé que les cartes de l'appli, avec son bord clair. Assez opaque pour
+    // que l'alerte se lise encore sur un ciel blanc.
+    let radius = row / 2.0;
     for y in 0..c.h {
         for x in 0..c.w {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             let dx = (radius - fx).max(fx - (w - radius)).max(0.0);
-            let d = radius - (dx * dx + (fy - radius).powi(2)).sqrt();
+            let dy = (radius - fy).max(fy - (h - radius)).max(0.0);
+            let d = if dx > 0.0 && dy > 0.0 { radius - (dx * dx + dy * dy).sqrt() } else { fx.min(w - fx).min(fy).min(h - fy) };
             let inside = (d + 0.5).clamp(0.0, 1.0);
-            c.over(x, y, [13.0, 14.0, 18.0], 0.74 * inside);
+            c.over(x, y, [13.0, 14.0, 18.0], 0.80 * inside);
             let edge = (1.0 - (d - 0.8).abs()).clamp(0.0, 1.0);
             c.over(x, y, [255.0; 3], edge * (0.34 - 0.18 * fy / h));
         }
     }
     // Centré sur la hauteur des chiffres, comme on les voit.
     let digit = big.font.outline_glyph(big.font.glyph_id('0').with_scale(big.scale)).map_or(12.0 * k, |o| o.px_bounds().height());
-    let base = (h / 2.0 + digit / 2.0).round();
-    let mut x = pad;
-    for p in &parts {
+    let first = (row / 2.0 + digit / 2.0).round();
+    for (i, p) in parts.iter().enumerate() {
+        let (line, column) = (i / per, i % per);
+        let x = pad + columns[..column].iter().sum::<f32>() + gap * column as f32;
+        let base = first + step * line as f32;
         big.write(&mut c, x, base, &p.0, p.2);
-        x += big.width(&p.0);
         if !p.1.is_empty() {
-            small.write(&mut c, x + near, base, p.1, SOFT);
-            x += near + small.width(p.1);
+            small.write(&mut c, x + big.width(&p.0) + near, base, p.1, SOFT);
         }
-        x += gap;
+    }
+    if free {
+        // Un trait fin, puis l'icône « agrandir » au milieu de l'arrondi.
+        let line = (w - button - 6.0 * k).round() as i32;
+        for y in (9.0 * k) as i32..(h - 9.0 * k) as i32 {
+            (0..(k.round() as i32).max(1)).for_each(|n| c.over(line + n, y, [255.0; 3], 0.22));
+        }
+        let icon = FontRef::try_from_slice(LUCIDE).ok()?;
+        let g = icon.glyph_id(ico::MAXIMIZE_2.chars().next()?).with_scale(15.0 * k * icon.height_unscaled() / icon.units_per_em()?);
+        if let Some(o) = icon.outline_glyph(g) {
+            let b = o.px_bounds();
+            let at = [(w - button / 2.0 - 4.0 * k - b.width() / 2.0).round() as i32, ((h - b.height()) / 2.0).round() as i32];
+            o.draw(|gx, gy, a| c.over(at[0] + gx as i32, at[1] + gy as i32, WHITE, a.min(1.0)));
+        }
     }
     Some((c.px, c.w, c.h))
 }

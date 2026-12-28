@@ -127,9 +127,10 @@ pub fn vitres(ctx: &Context) -> Vec<Vitre> {
     ctx.data(|d| d.get_temp::<Vitres>(Id::new("vitres"))).map(|v| v.to_vec()).unwrap_or_default()
 }
 
-// Partagées avec le compteur en jeu, qui écrit sans egui.
+// Partagées avec l'overlay, qui écrit sans egui.
 pub static ONEST_500: &[u8] = include_bytes!("../assets/onest-500.ttf");
 pub static ONEST_700: &[u8] = include_bytes!("../assets/onest-700.ttf");
+pub static LUCIDE: &[u8] = include_bytes!("../assets/icones.ttf");
 
 pub fn install(ctx: &Context) {
     let mut f = FontDefinitions::empty();
@@ -141,7 +142,7 @@ pub fn install(ctx: &Context) {
     add(FontFamily::Name("moyen".into()), "o500", ONEST_500);
     add(FontFamily::Name("fort".into()), "o600", include_bytes!("../assets/onest-600.ttf"));
     add(FontFamily::Name("gras".into()), "o700", ONEST_700);
-    add(FontFamily::Name("ico".into()), "ico", include_bytes!("../assets/icones.ttf"));
+    add(FontFamily::Name("ico".into()), "ico", LUCIDE);
     f.families.insert(FontFamily::Monospace, vec!["o400".into()]);
     ctx.set_fonts(f);
     // Notre thème, quel que soit celui de Windows.
@@ -469,13 +470,6 @@ pub fn carte<R>(ui: &mut Ui, r: Rect, contenu: impl FnOnce(&mut Ui) -> R) -> R {
     poser_carte(ui, r, R_CARTE, contenu)
 }
 
-/// La mini-fenêtre est une carte à elle seule, jusqu'aux bords. Ses coins sont ceux que
-/// Windows 11 donne à toutes les fenêtres : il coupe ce qui dépasse.
-pub fn plaque<R>(ui: &mut Ui, contenu: impl FnOnce(&mut Ui) -> R) -> R {
-    const COIN_WINDOWS: u8 = 8;
-    poser_carte(ui, ui.max_rect(), COIN_WINDOWS, contenu)
-}
-
 fn poser_carte<R>(ui: &mut Ui, r: Rect, rayon: u8, contenu: impl FnOnce(&mut Ui) -> R) -> R {
     verre(ui.painter(), ui.ctx(), r, rayon);
     let dedans = Rect::from_min_max(r.min + vec2(MARGE, HAUT), r.max - Vec2::splat(MARGE));
@@ -487,21 +481,63 @@ fn poser_carte<R>(ui: &mut Ui, r: Rect, rayon: u8, contenu: impl FnOnce(&mut Ui)
 /// Fenêtre posée sur la page. À travers le thème transparent, un verre dépoli : la page se
 /// devine dessous, floue et assombrie, sans gêner la lecture. Sinon, un panneau plein.
 pub fn fenetre<R>(ui: &mut Ui, r: Rect, contenu: impl FnOnce(&mut Ui) -> R) -> R {
-    let p = ui.painter();
-    if charte(ui.ctx()).glace.is_some() && crate::flou::possible() {
-        const FUMEE_FENETRE: f32 = 0.32;
-        let cr = CornerRadius::same(R_CARTE);
-        ombre(p, r, R_CARTE as f32, 28.0, 10.0, 0.46);
-        crate::flou::vitre(p, r, R_CARTE as f32, p.opacity());
-        let c = FUMEE.map(|v| (v * FUMEE_FENETRE) as u8);
-        p.rect_filled(r, cr, Color32::from_rgba_premultiplied(c[0], c[1], c[2], (255.0 * FUMEE_FENETRE) as u8));
-        vernis(p, ui.ctx(), r, R_CARTE);
-    } else {
-        plein(p, ui.ctx(), r, R_CARTE);
-    }
+    panneau(ui, r, R_CARTE, 0.32);
     let mut c = ui.new_child(UiBuilder::new().max_rect(r.shrink(24.0)).layout(Layout::top_down(Align::Min)));
     c.set_clip_rect(c.clip_rect().intersect(r));
     contenu(&mut c)
+}
+
+/// Le fond d'une fenêtre. `fumee` : ce que le verre assombrit de lui-même.
+fn panneau(ui: &Ui, r: Rect, rayon: u8, fumee: f32) {
+    let p = ui.painter();
+    if charte(ui.ctx()).glace.is_some() && crate::flou::possible() {
+        ombre(p, r, rayon as f32, 28.0, 10.0, 0.46);
+        crate::flou::vitre(p, r, rayon as f32, p.opacity());
+        let c = FUMEE.map(|v| (v * fumee) as u8);
+        p.rect_filled(r, CornerRadius::same(rayon), Color32::from_rgba_premultiplied(c[0], c[1], c[2], (255.0 * fumee) as u8));
+        vernis(p, ui.ctx(), r, rayon);
+    } else {
+        plein(p, ui.ctx(), r, rayon);
+    }
+}
+
+/// Menu du clic droit, à l'endroit cliqué. Renvoie la ligne choisie ; `Some(None)` : fermé
+/// sans rien choisir.
+pub fn menu(ctx: &Context, ou: Pos2, lignes: &[(&str, &str)]) -> Option<Option<usize>> {
+    const LARGE: f32 = 172.0;
+    const LIGNE: f32 = 36.0;
+    const BORD: f32 = 6.0;
+    let ecran = ctx.screen_rect();
+    let taille = vec2(LARGE, 2.0 * BORD + LIGNE * lignes.len() as f32);
+    // Près d'un bord, il s'ouvre de l'autre côté de la souris.
+    let coin = |v: f32, t: f32, fin: f32| if v + t > fin - 8.0 { (v - t).max(8.0) } else { v };
+    let r = Rect::from_min_size(pos2(coin(ou.x, taille.x, ecran.right()), coin(ou.y, taille.y, ecran.bottom())), taille);
+    let mut out = ctx.input(|i| i.key_pressed(Key::Escape) || !i.focused).then_some(None);
+    Area::new(Id::new("menu")).order(Order::Foreground).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
+        let dehors = ui.allocate_rect(ecran, Sense::click());
+        if (dehors.clicked() || dehors.secondary_clicked()) && !dehors.interact_pointer_pos().is_some_and(|p| r.contains(p)) {
+            out = Some(None);
+        }
+        panneau(ui, r, 14, 0.62);
+        for (i, (signe, nom)) in lignes.iter().enumerate() {
+            let l = Rect::from_min_size(r.min + vec2(BORD, BORD + LIGNE * i as f32), vec2(LARGE - 2.0 * BORD, LIGNE)).shrink2(vec2(0.0, 1.0));
+            let x = ui.interact(l, Id::new(("menu", i)), Sense::click());
+            let h = survol(ui, &x);
+            let p = ui.painter();
+            if h > 0.01 {
+                relief(p, l, blanc((38.0 * h) as u8), 2.0 * h, x.is_pointer_button_down_on());
+            }
+            icone(p, l.left() + 12.0, l.center().y, signe, 16.0, BLANC);
+            p.text(pos2(l.left() + 38.0, l.center().y), Align2::LEFT_CENTER, *nom, moyen(TEXTE), BLANC);
+            focus(ui, &x, 17);
+            x.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, *nom));
+            if main_sur(x, true).clicked() {
+                sound::play(Sound::Click);
+                out = Some(Some(i));
+            }
+        }
+    });
+    out
 }
 
 /// Pose une icône à gauche de `x`, centrée sur `y`. On centre le dessin et non sa
@@ -820,6 +856,78 @@ pub fn etiquette(ui: &mut Ui, nom: &str, precision: &str, on: bool) -> bool {
         sound::play(Sound::Toggle);
     }
     clic
+}
+
+/// Coin de l'écran à choisir : un petit écran et une place par coin. Un clic n'importe où
+/// dans un quart choisit le sien. `noms` : en haut à gauche, en haut à droite, puis en bas.
+pub fn coins(ui: &mut Ui, actuel: usize, noms: [&str; 4]) -> Option<usize> {
+    const ECRAN: Vec2 = vec2(138.0, 80.0);
+    const PLACE: Vec2 = vec2(38.0, 13.0);
+    const BORD: f32 = 8.0;
+    let (e, _) = ui.allocate_exact_size(ECRAN, Sense::hover());
+    // L'écran est plat : seules ses places se cliquent, elles seules ressortent.
+    ui.painter().rect(e, CornerRadius::same(11), Color32::from_black_alpha(66), Stroke::new(1.0_f32, blanc(44)), StrokeKind::Inside);
+    let mut out = None;
+    for (i, nom) in noms.into_iter().enumerate() {
+        let (d, b) = ((i % 2) as f32, (i / 2) as f32);
+        let quart = Rect::from_min_size(e.min + vec2(d, b) * ECRAN / 2.0, ECRAN / 2.0);
+        let r = ui.interact(quart, ui.id().with(("coin", i)), Sense::click());
+        let t = ui.ctx().animate_bool_with_time(r.id.with("on"), i == actuel, 0.18);
+        let h = survol(ui, &r);
+        let libre = ECRAN - PLACE - Vec2::splat(2.0 * BORD);
+        let place = Rect::from_min_size(e.min + Vec2::splat(BORD) + vec2(d, b) * libre, PLACE);
+        let p = ui.painter();
+        let c = choix(p, place, [t, h], 1.6, r.is_pointer_button_down_on());
+        // Choisie, la place devient un petit overlay : trois mesures côte à côte.
+        for k in -1..=1 {
+            let trait_ = Rect::from_center_size(c.center() + vec2(9.0 * k as f32, 0.0), vec2(6.0, 2.5));
+            p.rect_filled(trait_, CornerRadius::same(1), BLANC.gamma_multiply(t));
+        }
+        focus(ui, &r, 11);
+        r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, i == actuel, nom));
+        if main_sur(r, true).clicked() && i != actuel {
+            sound::play(Sound::Click);
+            out = Some(i);
+        }
+    }
+    out
+}
+
+/// Pourcentage à régler en glissant : la même bille que les interrupteurs, sur une barre
+/// plate. Un clic sur la barre y va tout droit, les flèches avancent d'un pas.
+pub fn glissiere(ui: &mut Ui, nom: &str, valeur: u32, bornes: std::ops::RangeInclusive<u32>, pas: u32) -> Option<u32> {
+    const BILLE: f32 = 20.0;
+    let (min, max) = (*bornes.start(), *bornes.end());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width().min(300.0), 34.0), Sense::click_and_drag());
+    let barre = Rect::from_center_size(rect.center() - vec2(28.0, 0.0), vec2(rect.width() - 56.0, 8.0));
+    let course = barre.shrink2(vec2(BILLE / 2.0, 0.0));
+    let mut v = valeur;
+    if let Some(m) = r.interact_pointer_pos() {
+        let t = ((m.x - course.left()) / course.width()).clamp(0.0, 1.0);
+        v = min + ((max - min) as f32 * t / pas as f32).round() as u32 * pas;
+    }
+    if r.has_focus() {
+        // Sans cela, les flèches passeraient au bouton d'à côté.
+        ui.memory_mut(|m| m.set_focus_lock_filter(r.id, EventFilter { horizontal_arrows: true, ..Default::default() }));
+        let (moins, plus) = ui.input(|i| (i.num_presses(Key::ArrowLeft) as u32, i.num_presses(Key::ArrowRight) as u32));
+        v = (v + plus * pas).saturating_sub(moins * pas);
+    }
+    let v = v.clamp(min, max);
+    let h = survol(ui, &r);
+    let x = course.left() + course.width() * (v - min) as f32 / (max - min) as f32;
+    let accent = charte(ui.ctx()).accent;
+    let p = ui.painter();
+    pilule(p, barre, blanc(36));
+    pilule(p, Rect::from_min_max(barre.min, pos2(x, barre.bottom())), accent);
+    relief(p, Rect::from_center_size(pos2(x, barre.center().y), Vec2::splat(BILLE)), mix(IVOIRE, Color32::WHITE, h), 2.0, false);
+    p.text(rect.right_center(), Align2::RIGHT_CENTER, format!("{v}\u{a0}%"), fort(TEXTE), BLANC);
+    focus(ui, &r, 17);
+    r.widget_info(|| WidgetInfo::slider(true, v as f64, nom));
+    let r = main_sur(r, true);
+    if r.clicked() || r.drag_stopped() {
+        sound::play(Sound::Click);
+    }
+    (v != valeur).then_some(v)
 }
 
 /// Couleur à choisir : une petite bille. Celle qui est choisie a un anneau.

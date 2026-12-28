@@ -1,4 +1,4 @@
-# Plein Régime 2.11
+# Plein Régime 2.15
 
 Optimise le PC pendant une partie, montre ce que le jeu utilise, dit ce qui l'a freiné, puis remet tout comme avant.
 
@@ -20,7 +20,7 @@ Optimise le PC pendant une partie, montre ce que le jeu utilise, dit ce qui l'a 
 | `src/history.rs` | parties enregistrées |
 | `src/sound.rs` | sons courts fabriqués par l'appli, aucun fichier |
 | `src/tray.rs` | icône près de l'horloge et son menu |
-| `src/overlay.rs` | compteur affiché pendant le jeu |
+| `src/overlay.rs` | overlay : mesures dans un coin de l'écran, en jeu ou quand l'appli est réduite |
 | `src/flou.rs` | verre dépoli des fenêtres posées sur la page |
 | `src/update.rs`, `outils/publier.py` | mises à jour depuis GitHub ; signature d'une nouvelle version |
 | `src/langue.rs` | français ou anglais |
@@ -34,7 +34,8 @@ Optimise le PC pendant une partie, montre ce que le jeu utilise, dit ce qui l'a 
 2. Ne jamais ouvrir le processus d'un jeu qui a un anticheat, ni ajouter de fichier dans son dossier.
 3. Ne fermer que les applis de la liste, ou ajoutées par l'utilisateur.
 4. Ne jamais toucher à l'antivirus, au pare-feu et aux mises à jour de Windows. Rien n'est désinstallé.
-5. Internet sert à deux choses : télécharger une fois l'image d'un jeu (Microsoft Store ou Steam), et chercher une nouvelle version sur GitHub. En HTTPS, sans rien envoyer, jamais pendant une partie. Sans Internet, un décor aux couleurs du jeu remplace l'image.
+5. Internet sert à deux choses : télécharger une fois l'image d'un jeu (Microsoft Store ou Steam), et chercher une nouvelle version sur GitHub. En HTTPS, sans rien envoyer d'autre que le nom d'un jeu ajouté à la main ou d'Epic (cherché sur Steam), jamais pendant une partie. Sans Internet, un décor aux couleurs du jeu remplace l'image.
+   - Recherche par nom (`art::search`, `games::names`) : `steam_appid.txt` d'abord, puis le nom du programme, celui du fichier et celui du dossier du jeu. Jamais le dossier du dessus, qui peut être personnel. Seul un titre identique est accepté. Rien trouvé : on redemande dans 30 jours.
 6. Un navigateur n'est arrêté sans question que si l'utilisateur l'a demandé.
 7. Ne dire que ce qui est mesuré. Quand une cause n'est pas sûre, l'écrire. Le gain du boost ne s'affiche qu'avec une partie d'au moins 8 minutes dans chaque mode, et seulement s'il dépasse l'écart entre deux parties du même mode (`compare` et `versus` dans `history.rs`).
 8. Mise en page : onglets en haut au centre, une carte par sujet. Seuls les boutons réagissent à la souris, l'image du jeu ne bouge pas. Dans toutes les cartes, le titre et les boutons d'en-tête sont sur la même ligne de 32 points (`entete` dans `theme.rs`), à 10 points du haut. Les cartes sont à 12 points l'une de l'autre, 14 entre les jeux. Tout ce qui se clique ressort, avec la même matière (`relief` dans `theme.rs`) : lumière en haut, bord clair puis sombre, ombre dessous. Rien n'est en creux ; ce qui est grisé est plat. Un bouton posé sur l'image du jeu (`Genre::Fume`) est en ardoise claire, avec un liseré jusqu'en bas : noir, il disparaissait dans l'ombre.
@@ -56,10 +57,9 @@ Le flou est celui de `SetWindowCompositionAttribute`, état 3, sans teinte (`set
 
 - **Avant de lancer** (`manque` dans `ui.rs`) : si la mémoire que le jeu réserve d'habitude ne tiendra pas, même après le boost, l'appli propose de fermer d'autres programmes. S'il y a la place, rien ne s'affiche.
 - **Près de l'horloge** : fermer la fenêtre la range. Rangée, elle ne dessine rien. Windows ne redessine pas une fenêtre cachée, et eframe tournerait à vide en attendant : `hide` dans `win.rs` lui accorde une image par seconde. « Quitter » dans le menu ferme pour de bon, après avoir tout remis.
-- **Compteur** : une fenêtre ordinaire, posée au-dessus, que la souris traverse. Rien n'est ajouté au jeu. Jamais sur Valorant (`counter_allowed`).
+- **Overlay** : une fenêtre ordinaire, posée au-dessus. Rien n'est ajouté au jeu. En jeu, la souris la traverse ; ailleurs, un clic rouvre l'appli. Elle se cache quand la grande fenêtre est ouverte. Coupée sur Valorant (`strictest`, et `barred` dès qu'un programme de ce jeu tourne), sauf si l'utilisateur l'autorise (`overlay_valorant`, éteint par défaut, avec l'avertissement sous l'interrupteur).
 - **Meilleur réglage** : deux réglages joués 10 minutes chacun au moins, et un écart plus grand que leurs variations. Sinon, « Pas encore sûr ».
 - **Barre du haut** : la fenêtre reste une vraie fenêtre Windows, seule sa barre de titre est retirée (`window_proc`). winit croit qu'elle est encore là : sa hauteur est retirée des tailles demandées. Le menu système (`WS_SYSMENU`) est retiré aussi : sinon Windows dessine ses trois boutons derrière notre barre, et on les voit à travers le verre.
-- **Mini-fenêtre** : une seule carte, jusqu'aux bords. Le reste est retiré.
 - **Couleur choisie** : elle colore aussi le fond. « Selon le jeu » garde l'image.
 - **Langue** : chaque texte s'écrit dans les deux langues, avec `mot` ou `dire!`. Les noms des listes fixes sont traduits au moment de les montrer (`fixe`). Les bilans des parties déjà jouées restent dans leur langue.
 
@@ -69,6 +69,7 @@ Le flou est celui de `SetWindowCompositionAttribute`, état 3, sans teinte (`set
 - **Écart affiché** (`smooth` dans `history.rs`) seulement s'il dépasse le hasard et si aucune partie ne dit le contraire. Il faut une partie de 8 minutes dans chaque mode, jouée avec la 2.8.
 - **Hors du jeu** : dès qu'une autre fenêtre passe devant, les images, les saccades et le bilan ne comptent plus. Beaucoup de jeux ralentissent exprès dans ce cas, ce qui faussait les moyennes.
 - **Déroulé** : 120 tranches au plus, plus larges pour une longue partie. Gardé pour les 80 dernières parties.
+- **Historique** : les 100 dernières parties. Au-delà, la plus ancienne s'efface et son temps s'ajoute à `temps.json`, pour que « Temps par jeu » reste juste. Un clic droit sur une ligne supprime la partie, temps compris ; « Annuler » la remet à sa place.
 
 ## Nouveautés de la 2.9, et leurs règles
 
@@ -76,13 +77,19 @@ Le flou est celui de `SetWindowCompositionAttribute`, état 3, sans teinte (`set
 - **Graphiques plats** : le relief essayé dans la 2.9 est retiré. Camemberts, barres, colonnes et courbes n'ont ni lumière ni ombre ; seul ce qui se clique est en relief.
 - **Barre de défilement des pages** : à 6 points des encadrés, pas au bord de la fenêtre.
 - **Élément choisi** (onglet, réglage, pastille) : verre teinté de la couleur vive avec un bord fin (`choix` et `teinte` dans `theme.rs`), à la place du blanc plein. Le dosage dépend du thème et de la clarté de la couleur, pour garder un contraste de 5 avec le texte. Seuls l'action principale et les interrupteurs allumés ont la couleur pleine.
-- **Mesures affichées** : un seul réglage pour le compteur et la petite fenêtre, dans l'encadré « Affichage » des réglages (`Measure` dans `overlay.rs`). Il en reste toujours une. Au-delà de trois, la petite fenêtre prend une deuxième ligne.
+- **Réglages de l'overlay** : un encadré à lui, sans aperçu : on le voit en jeu. Position : un petit écran, un quart par coin (`theme::coins`). Taille : une barre à glisser, de 100 à 200 % par pas de 5 (`theme::glissiere`). Il reste toujours une mesure. Au-delà de trois, il passe sur deux lignes, en colonnes (`overlay::per_line`).
+- **Retirer un jeu** : clic droit sur un jeu, dans « Jeux » (`theme::menu`), ou touche Suppr. Un jeu ajouté à la main s'oublie ; un jeu trouvé tout seul est noté dans `hidden_games`, sinon il reviendrait. « Annuler » sur le moment, « Remettre les jeux retirés » ensuite. Ses programmes ne sont jamais proposés à la fermeture, et l'overlay reste coupé si Valorant s'ouvre, sauf autorisation.
+- **Réglages protégés par Windows** (`Feature::page`, comme les widgets) : jamais écrits, même pour essayer. L'interrupteur ouvre la page de Windows. Le 25/12, l'antivirus a fermé et retiré la 2.14.2 deux minutes après son ouverture, juste après deux essais refusés sur les widgets.
+- **La famille du jeu** (`win::family`) : ce qu'un jeu a lancé lui-même n'est ni fermé, ni ralenti, ni vidé. `EpicWebHelper.exe` n'est plus rattaché à Epic : Valorant et 7DS Origin lancent le leur pour leurs pages web, et l'appli le fermait (corrigé en 2.15).
+- **Diagnostic** : dans Historique, à côté de la liste des parties.
+- **Mémoire trop petite** (`limits::strained`) : la mémoire est aussi en cause quand le jeu réserve plus de 90 % de celle du PC, ou quand les saccades suivent ses débordements (`trace::choked`). Les parties déjà notées sont rejugées à la lecture (`limits::revise`).
+- **En pleine partie** : les programmes de fond ne sont resserrés que si la mémoire dépasse 94 %, toutes les deux minutes au plus, et seulement ceux qui ont regonflé.
 - Pas de mesure du ping : refusée, gain trop faible.
 
 ## Nouveautés de la 2.10, et leurs règles
 
 - **Mises à jour** : 8 secondes après l'ouverture, puis toutes les 12 heures, jamais pendant un boost. L'appli lit `version.txt` dans la dernière Release, vérifie sa signature Ed25519, télécharge le programme, vérifie sa taille, son empreinte SHA-256 et son numéro, puis le pose à côté d'elle. Rien ne s'ouvre sans un clic sur « Mettre à jour ». Une version plus ancienne est ignorée, même signée.
-- **Ancienne version** : rangée dans `Anciennes versions` à la première ouverture de la nouvelle, jamais supprimée.
+- **Ancienne version** : rangée dans `Anciennes versions` à la première ouverture de la nouvelle, jamais supprimée. Si ce dossier existe déjà un cran plus haut ou dans un dossier voisin, avec d'autres versions dedans, il sert (`update::rangement`).
 - **Clé de signature** : jamais dans le dépôt. Sans elle, une version publiée est refusée par l'appli.
 
 - **Messages** : une réponse à un clic reste sous les onglets, sur toutes les pages, même quand on a défilé.

@@ -12,6 +12,7 @@ use winreg::enums::*;
 use winreg::{RegKey, RegValue};
 
 use crate::config::{load_json, log, save_json};
+use crate::langue::fixe;
 use crate::win;
 
 // ───────────────────────── Retour en arrière ─────────────────────────
@@ -46,7 +47,15 @@ const BOOK: &str = "allege.json";
 
 impl Book {
     fn load() -> Book {
-        load_json(BOOK).unwrap_or_default()
+        let mut b: Book = load_json(BOOK).unwrap_or_default();
+        // Un réglage protégé noté mais jamais accepté : rien à remettre, donc rien à écrire.
+        let held = |u: &Undo, f: &Feature| matches!(u, Undo::Value { machine, path, name, .. } if f.cuts.iter().any(|c| c.name == name && hive(*machine).open_subkey(path).is_ok_and(|k| k.get_value::<u32, _>(name).is_ok_and(|v| v == c.value))));
+        for f in FEATURES.iter().filter(|f| !f.page.is_empty()) {
+            if b.done.get(f.key).is_some_and(|l| !l.iter().any(|u| held(u, f))) {
+                b.done.remove(f.key);
+            }
+        }
+        b
     }
     fn save(&self) -> bool {
         save_json(BOOK, self)
@@ -70,7 +79,18 @@ fn write(b: &mut Book, key: &str, machine: bool, path: &str, name: &str, value: 
             return false;
         }
     }
-    hive(machine).create_subkey(path).is_ok_and(|(k, _)| k.set_raw_value(name, &value).is_ok())
+    let ok = hive(machine).create_subkey(path).is_ok_and(|(k, _)| k.set_raw_value(name, &value).is_ok());
+    if !ok && !known {
+        // Refusé : il n'y a rien à remettre.
+        if let Some(l) = b.done.get_mut(key) {
+            l.pop();
+            if l.is_empty() {
+                b.done.remove(key);
+            }
+        }
+        b.save();
+    }
+    ok
 }
 
 fn undo(u: &Undo) -> bool {
@@ -143,7 +163,13 @@ pub struct Feature {
     programs: &'static [&'static str],
     /// Début du nom des entrées de démarrage qui vont avec.
     linked: &'static str,
+    /// Interrupteur de Windows que son propriétaire peut avoir coupé lui-même : zéro, coupé.
+    own: Option<(&'static str, &'static str)>,
+    /// Page des paramètres où le couper à la main, quand Windows refuse qu'une appli le fasse.
+    pub page: &'static str,
 }
+
+const ADVANCED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 
 const CONTENT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
 
@@ -164,6 +190,8 @@ pub const FEATURES: &[Feature] = &[
         service: "",
         programs: &["Widgets.exe", "WidgetService.exe", "WidgetBoard.exe"],
         linked: "",
+        own: Some((ADVANCED, "TaskbarDa")),
+        page: "ms-settings:taskbar",
     },
     Feature {
         key: "copilot",
@@ -174,6 +202,8 @@ pub const FEATURES: &[Feature] = &[
         service: "",
         programs: &["Copilot.exe", "mscopilot.exe"],
         linked: "Microsoft.Copilot_",
+        own: None,
+        page: "",
     },
     Feature {
         key: "edge",
@@ -187,6 +217,8 @@ pub const FEATURES: &[Feature] = &[
         service: "",
         programs: &["msedge.exe"],
         linked: "MicrosoftEdgeAutoLaunch_",
+        own: None,
+        page: "",
     },
     Feature {
         key: "recherche",
@@ -197,6 +229,8 @@ pub const FEATURES: &[Feature] = &[
         service: "",
         programs: &["SearchHost.exe"],
         linked: "",
+        own: None,
+        page: "",
     },
     Feature {
         key: "pubs",
@@ -217,6 +251,8 @@ pub const FEATURES: &[Feature] = &[
         service: "",
         programs: &[],
         linked: "",
+        own: None,
+        page: "",
     },
     Feature {
         key: "telemetrie",
@@ -227,6 +263,8 @@ pub const FEATURES: &[Feature] = &[
         service: "DiagTrack",
         programs: &[],
         linked: "",
+        own: None,
+        page: "",
     },
 ];
 
@@ -236,7 +274,8 @@ impl Feature {
     /// L'état réel, lu dans Windows : quelqu'un d'autre a pu le changer.
     fn on(&self) -> bool {
         let value = |c: &Cut| hive(c.machine).open_subkey(c.path).ok()?.get_value::<u32, _>(c.name).ok();
-        let cut = self.cuts.iter().all(|c| value(c) == Some(c.value));
+        let by_hand = self.own.is_some_and(|(path, name)| hive(false).open_subkey(path).is_ok_and(|k| k.get_value::<u32, _>(name).is_ok_and(|v| v == 0)));
+        let cut = by_hand || self.cuts.iter().all(|c| value(c) == Some(c.value));
         let service = self.service.is_empty() || win::service_start_type(self.service).is_none_or(|t| t == DISABLED);
         !(cut && service)
     }
@@ -244,6 +283,12 @@ impl Feature {
     /// Coupe ou rétablit. Vrai si Windows a accepté.
     pub fn set(&self, on: bool) -> bool {
         let mut b = Book::load();
+        // Un réglage que Windows protège : on n'essaie pas d'y écrire. Un antivirus peut
+        // prendre cet essai pour une attaque. Seul ce que l'appli y a déjà mis est repris.
+        if !self.page.is_empty() && !(on && b.done.contains_key(self.key)) {
+            log(&format!("windows allégé : {}, à changer dans la page de Windows", self.title));
+            return false;
+        }
         let ok = if on { self.restore(&mut b) } else { self.cut(&mut b) };
         log(&format!("windows allégé : {} {}{}", self.title, if on { "remis" } else { "coupé" }, if ok { "" } else { ", refusé en partie" }));
         ok
@@ -537,13 +582,20 @@ pub fn read() -> State {
     State { features, startup, kept: hidden.len(), changed: book.done.len() }
 }
 
-/// Coupe tout ce qui peut l'être sans rien perdre. Renvoie (coupés, refusés).
-pub fn lighten() -> (usize, usize) {
+/// Reste-t-il quelque chose que « Tout couper » peut couper ?
+pub fn left() -> bool {
     let s = read();
-    let a = FEATURES.iter().zip(&s.features).filter(|(_, f)| f.0).map(|(f, _)| f.set(false));
-    let b = s.startup.iter().filter(|s| s.on && s.light).map(|s| s.set(false));
-    let r: Vec<bool> = a.chain(b).collect();
-    (r.iter().filter(|x| **x).count(), r.iter().filter(|x| !**x).count())
+    FEATURES.iter().zip(&s.features).any(|(f, on)| on.0 && f.page.is_empty()) || s.startup.iter().any(|s| s.on && s.light)
+}
+
+/// Coupe tout ce qui peut l'être sans rien perdre. Renvoie le nombre de coupés, et le nom de
+/// ceux que Windows a refusés.
+pub fn lighten() -> (usize, Vec<String>) {
+    let s = read();
+    let a = FEATURES.iter().zip(&s.features).filter(|(_, f)| f.0).map(|(f, _)| (f.set(false), fixe(f.title).to_string()));
+    let b = s.startup.iter().filter(|s| s.on && s.light).map(|s| (s.set(false), fixe(&s.label).to_string()));
+    let (ok, non): (Vec<_>, Vec<_>) = a.chain(b).partition(|r| r.0);
+    (ok.len(), non.into_iter().map(|r| r.1).collect())
 }
 
 /// Remet tout comme avant. Renvoie le nombre d'éléments que Windows a refusés.

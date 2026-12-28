@@ -176,6 +176,13 @@ fn ask_refresh() {
     }
 }
 
+/// Exécute un ordre venu d'ailleurs que de l'icône.
+pub fn order(o: Order) {
+    if let Some(t) = TRAY.get() {
+        (t.act)(o);
+    }
+}
+
 /// Montre ou retire l'icône.
 pub fn show(on: bool) {
     if SHOWN.swap(on, Ordering::Relaxed) != on {

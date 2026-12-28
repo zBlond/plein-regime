@@ -1,5 +1,6 @@
 //! Petites enveloppes autour de l'API Windows. Aucune logique métier ici.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
@@ -47,6 +48,8 @@ impl Drop for Handle {
 #[derive(Clone, Debug)]
 pub struct Proc {
     pub pid: u32,
+    /// Programme qui l'a lancé.
+    pub parent: u32,
     pub name: String,
 }
 
@@ -62,11 +65,31 @@ pub fn processes() -> Vec<Proc> {
         e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut ok = Process32FirstW(h.0, &mut e);
         while ok != 0 {
-            out.push(Proc { pid: e.th32ProcessID, name: from_wide(&e.szExeFile) });
+            out.push(Proc { pid: e.th32ProcessID, parent: e.th32ParentProcessID, name: from_wide(&e.szExeFile) });
             ok = Process32NextW(h.0, &mut e);
         }
     }
     out
+}
+
+/// Ces programmes et tout ce qu'ils ont lancé : les pages web d'un jeu sont à lui, même si
+/// leur programme porte le nom d'une autre appli. Aucun n'est ouvert pour le savoir.
+pub fn family(procs: &[Proc], names: &[String]) -> HashSet<u32> {
+    let mut out: HashSet<u32> = procs.iter().filter(|p| names.iter().any(|n| n.eq_ignore_ascii_case(&p.name))).map(|p| p.pid).collect();
+    loop {
+        let more: Vec<u32> = procs.iter().filter(|p| out.contains(&p.parent) && !out.contains(&p.pid)).map(|p| p.pid).collect();
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
+    }
+}
+
+pub fn family_check() -> bool {
+    let p = |pid, parent, name: &str| Proc { pid, parent, name: name.into() };
+    let all = [p(4, 0, "System"), p(10, 4, "Steam.exe"), p(20, 10, "Jeu.exe"), p(30, 20, "msedgewebview2.exe"), p(31, 30, "msedgewebview2.exe"), p(40, 4, "msedgewebview2.exe"), p(0, 0, "")];
+    let f = family(&all, &["jeu.exe".into()]);
+    f == HashSet::from([20, 30, 31]) && family(&all, &["absent.exe".into()]).is_empty()
 }
 
 pub fn proc_path(pid: u32) -> Option<String> {
@@ -368,6 +391,8 @@ pub enum Closed {
     Yes,
     /// Une fenêtre est restée ouverte (téléchargement, question…) : on n'insiste pas.
     Refused,
+    /// Plus de fenêtre, mais l'appli se relance toute seule.
+    Back,
 }
 
 /// Demande poliment aux applis de se fermer, puis termine seulement celles
@@ -390,15 +415,27 @@ pub fn close_app(names: &[String]) -> Closed {
     if !left.is_empty() {
         std::thread::sleep(Duration::from_millis(900));
     }
-    for pid in pids_named(names) {
-        unsafe {
-            let h = Handle(OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid));
-            if !h.0.is_null() && TerminateProcess(h.0, 0) != 0 {
-                WaitForSingleObject(h.0, 1500);
+    // Une partie de l'appli peut relancer l'autre le temps qu'on les termine : on repasse.
+    for _ in 0..4 {
+        let left = pids_named(names);
+        if left.is_empty() {
+            // Le temps de voir si elle revient.
+            std::thread::sleep(Duration::from_millis(250));
+            if pids_named(names).is_empty() {
+                return Closed::Yes;
+            }
+            continue;
+        }
+        for pid in left {
+            unsafe {
+                let h = Handle(OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid));
+                if !h.0.is_null() && TerminateProcess(h.0, 0) != 0 {
+                    WaitForSingleObject(h.0, 1500);
+                }
             }
         }
     }
-    if pids_named(names).is_empty() { Closed::Yes } else { Closed::Refused }
+    if pids_named(names).is_empty() { Closed::Yes } else { Closed::Back }
 }
 
 // ───────────────────────── Mémoire et processeur ─────────────────────────
@@ -414,6 +451,17 @@ pub struct Mem {
 impl Mem {
     pub fn used_ratio(&self) -> f32 {
         if self.total == 0 { 0.0 } else { 1.0 - self.free as f32 / self.total as f32 }
+    }
+}
+
+/// Temps processeur consommé par l'appli elle-même depuis son ouverture.
+pub fn own_cpu() -> Duration {
+    unsafe {
+        let mut t: [FILETIME; 4] = zeroed();
+        let [a, b, kernel, user] = &mut t;
+        GetProcessTimes(GetCurrentProcess(), a, b, kernel, user);
+        let v = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+        Duration::from_nanos((v(kernel) + v(user)) * 100)
     }
 }
 
@@ -519,12 +567,6 @@ fn memory_command(mut cmd: i32) -> bool {
 /// Libère la mémoire que Windows garde en réserve (« en veille »).
 pub fn purge_standby() -> bool {
     memory_command(4)
-}
-
-/// N'enlève que ce que Windows juge lui-même sans intérêt : utilisable en pleine
-/// partie sans obliger le jeu à relire ses fichiers.
-pub fn purge_useless_standby() -> bool {
-    memory_command(5)
 }
 
 // ───────────────────────── Alimentation ─────────────────────────
@@ -1349,7 +1391,7 @@ pub fn paint_frame(title: &str, [r, g, b]: [u8; 3]) {
     let set = |what: i32, v: u32| unsafe { DwmSetWindowAttribute(w, what as u32, &v as *const _ as *const c_void, 4) };
     let c = r as u32 | (g as u32) << 8 | (b as u32) << 16;
     set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
-    // Coins ronds, demandés : la mini-fenêtre, sans bords à tirer, pourrait ne pas en avoir.
+    // Coins ronds, demandés : ceux des autres fenêtres de Windows 11.
     set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32);
     set(DWMWA_CAPTION_COLOR, c);
     set(DWMWA_BORDER_COLOR, c);
@@ -1401,6 +1443,11 @@ pub fn in_front(pids: &[u32]) -> bool {
 
 pub fn hidden(title: &str) -> bool {
     own_window(title).is_some_and(|w| unsafe { IsWindowVisible(w) == 0 })
+}
+
+/// Ouverte à l'écran : ni cachée, ni réduite.
+pub fn open(title: &str) -> bool {
+    own_window(title).is_some_and(|w| unsafe { IsWindowVisible(w) != 0 && IsIconic(w) == 0 })
 }
 
 /// La ramène devant, qu'elle soit cachée ou réduite.
@@ -1751,6 +1798,31 @@ pub fn file_version(path: &str) -> Option<u64> {
         let half = |i: usize| Some(u32::from_le_bytes(v.get(at + i..at + i + 4)?.try_into().ok()?) as u64);
         Some(half(8)? << 32 | half(12)?)
     }
+}
+
+/// Texte d'une fiche de version : `ProductName` donne souvent le vrai nom d'un jeu.
+pub fn version_text(path: &str, key: &str) -> Option<String> {
+    unsafe {
+        let m = as_data(path);
+        if m.is_null() {
+            return None;
+        }
+        let v = resource(m, 1 as *const u16, RT_VERSION);
+        windows_sys::Win32::Foundation::FreeLibrary(m);
+        text_of(&v?, key)
+    }
+}
+
+/// Chaque texte : sa taille, celle de sa valeur, son type, la clé, puis la valeur, calée sur
+/// un multiple de 4 octets.
+fn text_of(version: &[u8], key: &str) -> Option<String> {
+    let u: Vec<u16> = version.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let k: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let at = u.windows(k.len()).position(|w| w == k).filter(|at| *at >= 3 && u[at - 2] > 0)?;
+    let from = (at + k.len()).next_multiple_of(2);
+    let s: Vec<u16> = u.get(from..)?.iter().take(100).take_while(|c| **c != 0).copied().collect();
+    let s = String::from_utf16(&s).ok()?.trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 /// Logo d'un programme dans toutes ses tailles d'origine, au format .ico.
