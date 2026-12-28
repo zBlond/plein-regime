@@ -1,5 +1,7 @@
 # Plein Régime
 
+[English](README.en.md)
+
 Plein Régime prépare un PC Windows pour un jeu, mesure ce que ça change, puis remet tout comme avant.
 
 ![Page Historique de Plein Régime](docs/historique.png)
@@ -25,6 +27,21 @@ Windows peut afficher « Windows a protégé votre ordinateur », parce que l'ap
 
 Il faut Windows 10 ou 11, en 64 bits.
 
+## Désinstaller
+
+1. Page Windows : clique sur « Tout remettre ».
+2. Page Réglages : coupe « Démarrer avec Windows » et « Raccourci sur le Bureau ».
+3. Clic droit sur l'icône près de l'horloge, puis « Quitter ».
+4. Supprime le programme et le dossier `%APPDATA%\PleinRegime` (réglages, historique et images).
+
+## Ce qu'il change sur le PC
+
+| Quand | Quoi | Comment c'est remis |
+|---|---|---|
+| Pendant une partie, selon les options allumées | alimentation, mode Jeu, carte graphique choisie pour le jeu, priorités, animations, notifications, deuxième écran ; services WSearch, SysMain, DiagTrack, BITS et DoSvc en pause ; applis de fond autorisées fermées | tout seul, à la fin de la partie |
+| Page Windows, seulement à ta demande | Copilot au démarrage, Edge en arrière-plan, recherche web du menu Démarrer, applis suggérées, statistiques envoyées à Microsoft, applis au démarrage | « Tout remettre » |
+| Page Réglages | raccourci du Bureau, tâche planifiée de « Démarrer avec Windows » | les mêmes interrupteurs |
+
 ## Mises à jour
 
 À l'ouverture, jamais pendant une partie, l'appli regarde ici s'il existe une version plus récente. Elle la télécharge, vérifie sa signature, puis affiche « Mettre à jour ». L'ancienne version est rangée dans `Anciennes versions`. Le réglage « Mises à jour automatiques » coupe tout ça.
@@ -35,8 +52,35 @@ Il faut Windows 10 ou 11, en 64 bits.
 - Il ne lit pas et ne modifie pas les jeux protégés par un anticheat, et n'ajoute rien dans leur dossier. Son overlay est coupé sur Valorant : tu peux l'y autoriser, à tes risques, dans les réglages.
 - Il n'envoie aucune donnée sur toi ou tes parties. Il utilise Internet pour télécharger l'image d'un jeu (Microsoft Store ou Steam) et ses propres mises à jour (GitHub). Pour un jeu d'Epic ou ajouté à la main, son nom est cherché sur Steam.
 
+## Vie privée
+
+L'appli n'a ni compte, ni publicité, ni statistiques d'utilisation. Tes réglages, tes parties et le journal restent dans `%APPDATA%\PleinRegime`, sur ton PC.
+
+Elle contacte seulement ces sites, jamais pendant une partie :
+
+| Site | Pourquoi | Ce qui est envoyé |
+|---|---|---|
+| Microsoft Store et Steam | télécharger une fois l'image d'un jeu | le numéro du jeu, ou son nom s'il vient d'Epic ou a été ajouté à la main |
+| GitHub | chercher et télécharger une nouvelle version | rien de plus que la demande ; se coupe avec « Mises à jour automatiques » |
+
+Comme tout site, ils voient ton adresse IP. Leurs règles : [Microsoft](https://privacy.microsoft.com/fr-fr/privacystatement), [Steam](https://store.steampowered.com/privacy_agreement/), [GitHub](https://docs.github.com/fr/site-policy/privacy-policies/github-general-privacy-statement).
+
+## Code signing policy
+
+Le programme n'a pas encore de signature reconnue par Windows. Les règles, pour quand il en aura une :
+
+- Seuls les programmes de ce dépôt sont signés. GitHub les fabrique à partir du code visible ici, avec [construire.yml](.github/workflows/construire.yml).
+- Chaque version est approuvée à la main avant d'être signée.
+- Auteur, relecteur et approbateur : [zBlond](https://github.com/zBlond).
+
+Les mises à jour ont déjà leur propre signature : l'appli refuse un fichier qui ne vient pas de l'auteur.
+
 ## Pour les développeurs
 
 Le code est en Rust, avec egui. [LISEZMOI.md](LISEZMOI.md) décrit les fichiers, les règles du projet et la compilation.
 
-Le code est visible, mais sans licence libre : demande avant de le réutiliser. La police Onest et les icônes Lucide gardent leur propre licence, dans `assets`.
+## Licence
+
+Plein Régime est un logiciel libre, sous [licence GNU GPL](LICENSE), version 3 ou plus récente. Tu peux l'utiliser, le modifier et le partager, à condition de garder la même licence et de publier ton code. Il est fourni sans garantie.
+
+© 2026 zBlond. Les composants d'autres auteurs gardent leur licence : [LICENCES-TIERS.txt](LICENCES-TIERS.txt), et `assets` pour la police Onest et les icônes Lucide.

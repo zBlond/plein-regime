@@ -27,6 +27,7 @@ Optimise le PC pendant une partie, montre ce que le jeu utilise, dit ce qui l'a 
 | `src/win.rs` | appels Windows, sans décision : boost, verre, raccourci, écran |
 | `src/ui.rs`, `src/charts.rs`, `src/theme.rs`, `src/images.rs` | fenêtre, graphiques, thèmes Classique et Transparent, couleurs |
 | `examples/essai.rs` | essais en console |
+| `outils/licences.py` | refait `LICENCES-TIERS.txt` quand `Cargo.lock` change |
 
 ## Règles à garder
 
@@ -96,9 +97,10 @@ Le flou est celui de `SetWindowCompositionAttribute`, état 3, sans teinte (`set
 
 ### Publier une version
 
-1. Changer `version` dans `Cargo.toml`, compiler sans l'option `demo`, nommer le programme `PleinRegime-X.Y.exe`.
-2. `python3 outils/publier.py fiche plein-regime.key PleinRegime-X.Y.exe` : écrit `version.txt`.
-3. Créer la Release `vX.Y` sur GitHub avec ces deux fichiers, et la laisser comme dernière version (« latest »).
+1. Changer `version` dans `Cargo.toml` et envoyer le code sur `main` : GitHub fabrique et contrôle `PleinRegime-X.Y.exe` (`.github/workflows/construire.yml`, `outils/controler.sh`). Il se récupère dans l'onglet « Actions ».
+2. Essayer ce fichier-là, et vérifier que l'antivirus l'accepte : un programme recompilé est un nouveau fichier.
+3. `python3 outils/publier.py fiche plein-regime.key PleinRegime-X.Y.exe` : écrit `version.txt`. À faire en dernier : tout changement du programme, même une signature Windows, rend cette fiche fausse.
+4. Créer la Release `vX.Y` sur GitHub avec ces deux fichiers, et la laisser comme dernière version (« latest »).
 
 ## Compiler sous Windows
 
@@ -106,4 +108,4 @@ Installer Rust, supprimer `.cargo/config.toml`, puis `cargo build --release`.
 Ne pas activer l'option `demo` : elle affiche de fausses mesures et un faux bureau, pour les captures d'écran et la mesure du contraste des textes.
 
 Réglages, historique, journal et images : `%APPDATA%\PleinRegime`.
-Police Onest (licence OFL) et icônes Lucide (licence ISC), textes dans `assets`.
+Licence : GNU GPL, version 3 ou plus récente (`LICENSE`). Police Onest (licence OFL) et icônes Lucide (licence ISC), textes dans `assets` ; autres composants dans `LICENCES-TIERS.txt`.
