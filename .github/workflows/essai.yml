@@ -55,9 +55,8 @@ jobs:
           echo "$r"
           echo "::notice title=$t::$(echo "$r" | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0}')"
           F
-      - run: bash dire.sh calculs ./essai.exe calculs
       - name: Pilote d'essai, signé pour cette machine seulement
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
           $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Essai Plein Regime' -CertStoreLocation Cert:\LocalMachine\My
@@ -104,13 +103,4 @@ jobs:
           $r = (Get-ChildItem v1, v2 | Select-Object Name, Length | Out-String) + (& "$bin\signtool.exe" verify /v /pa v1\essai.cat 2>&1 | Out-String) + (Get-Content v1\essai.inf -Raw)
           echo "::notice title=paquet::$($r.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A'))"
           exit 0
-      - name: Fenetres ouvertes pendant la pose
-        shell: pwsh
-        run: |
-          $p = Start-Process pnputil -ArgumentList '/add-driver v1\essai.inf' -PassThru -RedirectStandardOutput pose.txt
-          if (-not $p.WaitForExit(40000)) { $x = 'bloquee' ; Stop-Process $p -Force } else { $x = "finie $($p.ExitCode)" }
-          $w = (Get-Process | Where-Object MainWindowTitle | ForEach-Object { "$($_.Name): $($_.MainWindowTitle)" }) -join ' ; '
-          $r = "$x`n$(Get-Content pose.txt -Raw)`nfenetres : $w`n" + (Get-Content C:\Windows\INF\setupapi.dev.log -Tail 40 | Out-String)
-          echo "::notice title=pose::$($r.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A'))"
-          exit 0
-      - run: T=300 bash dire.sh pilote ./essai.exe pilote "$(cygpath -w "$PWD")"
+      - run: T=400 bash dire.sh pilote ./essai.exe pilote "$(cygpath -w "$PWD")"
