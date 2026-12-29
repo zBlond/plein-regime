@@ -89,5 +89,7 @@ const FIXES: &[(&str, &str)] = &[
     ("Envoyées en fond, sans lien avec les mises à jour", "Sent in the background, unrelated to updates"),
     ("Chrome préchargé", "Chrome preloaded"),
     ("Avast Browser préchargé", "Avast Browser preloaded"),
+    ("AVG Browser préchargé", "AVG Browser preloaded"),
     ("Brave préchargé", "Brave preloaded"),
+    ("Actualités de Windows", "Windows news"),
 ];

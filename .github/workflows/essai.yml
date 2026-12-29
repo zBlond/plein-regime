@@ -1,0 +1,60 @@
+# Essai de l'état du PC sur un vrai Windows, sur une machine jetable de GitHub.
+name: Essai
+on:
+  push:
+    branches: [essai]
+permissions:
+  contents: read
+jobs:
+  fabriquer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install 1.97.0 --profile minimal --target x86_64-pc-windows-gnu
+          rustup default 1.97.0
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends gcc-mingw-w64-x86-64
+      - run: cargo build --release --locked --bin PleinRegime --example essai
+      - run: |
+          mkdir s
+          cp $(find target -name PleinRegime.exe -path '*release/PleinRegime.exe') $(find target -name essai.exe -path '*examples/essai.exe') s/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: essai
+          path: s
+  windows:
+    needs: fabriquer
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: essai
+      - name: Remettre Windows Update en marche
+        shell: pwsh
+        run: |
+          Set-Service wuauserv -StartupType Manual
+          Start-Service wuauserv
+          Get-Service wuauserv, bits, dosvc, wscsvc | Format-Table Name, Status, StartType
+      - name: Dire
+        run: |
+          cat > dire.sh <<'F'
+          # Le résultat dans une note, lisible sans ouvrir le journal.
+          t=$1; shift
+          r=$(timeout 1500 "$@" 2>&1 | tr -d '\r' | cut -c1-3000 | head -c 30000); c=$?
+          echo "$r"
+          echo "::notice title=$t::$(echo "$r" | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0}')"
+          F
+      - run: bash dire.sh calculs ./essai.exe calculs
+      - run: bash dire.sh winget cmd //c "winget --version & where winget & winget list --upgrade-available --source winget --accept-source-agreements"
+      - run: bash dire.sh etat ./essai.exe etat
+      - run: bash dire.sh installe ./essai.exe installe
+      - run: bash dire.sh appli ./essai.exe appli
+      - run: bash dire.sh etat2 ./essai.exe etat

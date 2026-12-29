@@ -889,8 +889,10 @@ pub fn animations_enabled() -> bool {
     v != 0
 }
 
-pub fn set_animations(on: bool) {
-    unsafe { SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, on as usize as *mut c_void, SPIF_SENDCHANGE) };
+/// `lasting` : le choix tient aussi après un redémarrage.
+pub fn set_animations(on: bool, lasting: bool) {
+    let how = if lasting { SPIF_SENDCHANGE | SPIF_UPDATEINIFILE } else { SPIF_SENDCHANGE };
+    unsafe { SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, on as usize as *mut c_void, how) };
 }
 
 pub fn broadcast_theme_change() {
@@ -1101,6 +1103,25 @@ pub fn now() -> Date {
         GetLocalTime(&mut t);
         Date { y: t.wYear, mo: t.wMonth, d: t.wDay, h: t.wHour, mi: t.wMinute }
     }
+}
+
+/// Empêche le PC de s'endormir, le temps d'une installation.
+pub fn stay_awake(on: bool) {
+    unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
+}
+
+/// Noms des cartes graphiques branchées.
+pub fn adapters() -> Vec<String> {
+    let mut out = vec![];
+    let mut d: DISPLAY_DEVICEW = unsafe { zeroed() };
+    d.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+    let mut i = 0;
+    while unsafe { EnumDisplayDevicesW(null(), i, &mut d, 0) } != 0 {
+        let n = d.DeviceString.iter().position(|c| *c == 0).unwrap_or(d.DeviceString.len());
+        out.push(String::from_utf16_lossy(&d.DeviceString[..n]));
+        i += 1;
+    }
+    out
 }
 
 pub fn disk_free(path: &str) -> Option<(u64, u64)> {
@@ -1489,18 +1510,43 @@ pub fn windows_build() -> u32 {
     })
 }
 
-/// Windows peut-il flouter ce qu'il y a derrière, en ce moment ? Pas quand ses effets de
-/// transparence sont coupés ou la batterie économisée.
-pub fn can_frost() -> bool {
+/// Pourquoi Windows ne floute pas ce qu'il y a derrière, en ce moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Frost {
+    Yes,
+    /// Windows trop ancien.
+    Old,
+    /// Effets de transparence coupés dans les paramètres.
+    Effects,
+    /// Batterie économisée.
+    Saver,
+}
+
+const THEME: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+/// Remet les effets de transparence de Windows, à la demande de l'utilisateur.
+pub fn allow_effects() -> bool {
+    let ok = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(THEME).and_then(|(k, _)| k.set_value("EnableTransparency", &1u32)).is_ok();
+    broadcast_theme_change();
+    ok
+}
+
+/// Windows peut-il flouter ce qu'il y a derrière, en ce moment ?
+pub fn frost() -> Frost {
     let effects = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+        .open_subkey(THEME)
         .and_then(|k| k.get_value::<u32, _>("EnableTransparency"))
         .unwrap_or(1);
     let saver = unsafe {
         let mut s: SYSTEM_POWER_STATUS = zeroed();
         GetSystemPowerStatus(&mut s) != 0 && s.SystemStatusFlag == 1
     };
-    windows_build() >= 17_134 && effects != 0 && !saver
+    match () {
+        _ if windows_build() < 17_134 => Frost::Old,
+        _ if effects == 0 => Frost::Effects,
+        _ if saver => Frost::Saver,
+        _ => Frost::Yes,
+    }
 }
 
 /// Le flou est-il demandé ?

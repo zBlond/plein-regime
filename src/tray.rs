@@ -16,7 +16,6 @@ use crate::win::{self, wide};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Order {
     Open,
-    Launch,
     Boost,
     Stop,
     Quit,

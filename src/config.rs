@@ -137,21 +137,10 @@ pub struct Config {
     /// Taille de l'interface, en pour cent.
     pub scale: u32,
     pub language: Langue,
-    /// Encadrés de l'accueil que l'utilisateur ne veut pas voir.
-    pub hidden_cards: BTreeSet<Card>,
+    /// Laisse en place, après la partie, les réglages de Windows qui ne gênent pas.
+    pub keep: bool,
     /// Liste des parties repliée, dans l'historique.
     pub plays_hidden: bool,
-}
-
-/// Encadrés de l'accueil. L'image du jeu et ses boutons restent toujours.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Card {
-    Live,
-    Parts,
-    Fps,
-    Heat,
-    Prepare,
-    Apps,
 }
 
 impl Default for Config {
@@ -186,7 +175,7 @@ impl Default for Config {
             previous: None,
             scale: 100,
             language: Langue::Fr,
-            hidden_cards: BTreeSet::new(),
+            keep: false,
             plays_hidden: false,
         }
     }

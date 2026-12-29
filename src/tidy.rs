@@ -12,7 +12,7 @@ use winreg::enums::*;
 use winreg::{RegKey, RegValue};
 
 use crate::config::{load_json, log, save_json};
-use crate::langue::fixe;
+use crate::langue::{fixe, mot};
 use crate::win;
 
 // ───────────────────────── Retour en arrière ─────────────────────────
@@ -349,6 +349,29 @@ enum Place {
     Store { path: String },
 }
 
+/// Ce qu'on perdrait en coupant une appli au démarrage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stays {
+    #[default]
+    No,
+    Files,
+    Device,
+    Safety,
+    Updates,
+}
+
+impl Stays {
+    pub fn why(self) -> &'static str {
+        match self {
+            Stays::No => "",
+            Stays::Files => mot("Sauvegarde tes fichiers", "Backs up your files"),
+            Stays::Device => mot("Fait marcher un appareil branché", "Runs a connected device"),
+            Stays::Safety => mot("Protège ta connexion", "Protects your connection"),
+            Stays::Updates => mot("Garde un programme à jour", "Keeps a program up to date"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Startup {
     /// Nom technique, celui de Windows.
@@ -357,8 +380,9 @@ pub struct Startup {
     /// Programme lancé, pour connaître sa mémoire. Vide si inconnu.
     exe: String,
     pub on: bool,
-    /// Coupée par le bouton « Alléger » : elle s'ouvre très bien à la demande.
-    pub light: bool,
+    /// Pourquoi « Tout couper » la laisse. Vide : elle est coupée, elle s'ouvre très bien à la
+    /// demande.
+    pub stays: Stays,
     pub memory: u64,
     place: Place,
 }
@@ -368,61 +392,89 @@ const RUN32: &str = "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\
 const APPROVED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved";
 const STORE: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\SystemAppData";
 
-/// début du nom technique ou du programme, nom lisible, coupée par « Alléger »
-const KNOWN: &[(&str, &str, bool)] = &[
-    ("discord", "Discord", true),
-    ("steam", "Steam", true),
-    ("epicgameslauncher", "Epic Games", true),
-    ("eadesktop", "EA app", true),
-    ("ealauncher", "EA app", true),
-    ("ubisoft", "Ubisoft Connect", true),
-    ("battle.net", "Battle.net", true),
-    ("gogalaxy", "GOG Galaxy", true),
-    ("galaxyclient", "GOG Galaxy", true),
-    ("riotclient", "Riot Client", true),
-    ("overwolf", "Overwolf", true),
-    ("curseforge", "CurseForge", true),
-    ("spotify", "Spotify", true),
-    ("com.squirrel.teams", "Teams", true),
-    ("msteams", "Teams", true),
-    ("teams", "Teams", true),
-    ("skype", "Skype", true),
-    ("googlechromeautolaunch", "Chrome préchargé", true),
-    ("avastbrowserautolaunch", "Avast Browser préchargé", true),
-    ("bravesoftware", "Brave préchargé", true),
-    ("brave", "Brave préchargé", true),
-    ("opera", "Opera", true),
-    ("vivaldi", "Vivaldi", true),
-    ("adobe", "Adobe", true),
-    ("ccxprocess", "Adobe", true),
-    ("microsoft.549981c3f5f10", "Cortana", true),
-    ("microsoft.yourphone", "Mobile connecté", true),
-    ("microsoft.gamingapp", "Xbox", true),
-    ("microsoft.powerautomatedesktop", "Power Automate", true),
-    ("microsoft.windowsterminal", "Terminal", true),
-    ("microsoft.todos", "To Do", true),
-    ("microsoft.outlookforwindows", "Outlook", true),
-    ("spotifyab", "Spotify", true),
-    // Celles-ci restent : tu perdrais une sauvegarde, un message ou un fond d'écran.
-    ("onedrive", "OneDrive", false),
-    ("googledrivefs", "Google Drive", false),
-    ("dropbox", "Dropbox", false),
-    ("5319275a.whatsappdesktop", "WhatsApp", false),
-    ("whatsapp", "WhatsApp", false),
-    ("telegram", "Telegram", false),
-    ("wallpaperengine", "Wallpaper Engine", false),
-    ("wallpaper64", "Wallpaper Engine", false),
-    ("lghub", "Logitech G HUB", false),
-    ("ollama", "Ollama", false),
-    ("claude", "Claude", false),
+/// Début du nom technique ou du programme, nom lisible.
+const KNOWN: &[(&str, &str)] = &[
+    ("discord", "Discord"),
+    ("steam", "Steam"),
+    ("epicgameslauncher", "Epic Games"),
+    ("eadesktop", "EA app"),
+    ("ealauncher", "EA app"),
+    ("ubisoft", "Ubisoft Connect"),
+    ("battle.net", "Battle.net"),
+    ("gogalaxy", "GOG Galaxy"),
+    ("galaxyclient", "GOG Galaxy"),
+    ("riotclient", "Riot Client"),
+    ("roblox", "Roblox"),
+    ("plariumplay", "Plarium Play"),
+    ("overwolf", "Overwolf"),
+    ("curseforge", "CurseForge"),
+    ("spotify", "Spotify"),
+    ("com.squirrel.teams", "Teams"),
+    ("msteams", "Teams"),
+    ("teams", "Teams"),
+    ("skype", "Skype"),
+    ("googlechromeautolaunch", "Chrome préchargé"),
+    ("avastbrowserautolaunch", "Avast Browser préchargé"),
+    ("avgbrowserautolaunch", "AVG Browser préchargé"),
+    ("bravesoftware", "Brave préchargé"),
+    ("brave", "Brave préchargé"),
+    ("opera", "Opera"),
+    ("vivaldi", "Vivaldi"),
+    ("adobe", "Adobe"),
+    ("ccxprocess", "Adobe"),
+    ("microsoft.549981c3f5f10", "Cortana"),
+    ("microsoft.yourphone", "Mobile connecté"),
+    ("microsoft.gamingapp", "Xbox"),
+    ("microsoft.powerautomatedesktop", "Power Automate"),
+    ("microsoft.windowsterminal", "Terminal"),
+    ("microsoft.todos", "To Do"),
+    ("microsoft.outlookforwindows", "Outlook"),
+    ("microsoft.startexperiencesapp", "Actualités de Windows"),
+    ("envoyer à onenote", "OneNote"),
+    ("send to onenote", "OneNote"),
+    ("5319275a.whatsappdesktop", "WhatsApp"),
+    ("whatsapp", "WhatsApp"),
+    ("telegram", "Telegram"),
+    ("wallpaperengine", "Wallpaper Engine"),
+    ("wallpaper64", "Wallpaper Engine"),
+    ("ollama", "Ollama"),
+    ("claude", "Claude"),
+    ("onedrive", "OneDrive"),
+    ("googledrivefs", "Google Drive"),
+    ("dropbox", "Dropbox"),
+    ("icloud", "iCloud"),
+    ("lghub", "Logitech G HUB"),
+    ("logioptions", "Logitech Options"),
+    ("icue", "Corsair iCUE"),
+    ("steelseries", "SteelSeries GG"),
+    ("sunjavaupdatesched", "Java"),
+    ("jusched", "Java"),
 ];
 
-/// Sécurité, son, pavé tactile, touches et outils du constructeur : jamais proposés.
+/// Celles que « Tout couper » laisse, avec la raison affichée. Un bout du nom suffit.
+const LEFT_ON: &[(Stays, &[&str])] = &[
+    (Stays::Files, &["onedrive", "googledrivefs", "dropbox", "icloud", "megasync", "pcloud", "nextcloud", "owncloud", "protondrive", "backblaze", "bztray", "acronis", "macrium", "veeam", "carbonite", "synology", "kdrive", "hubic"]),
+    (
+        Stays::Device,
+        &[
+            "lghub", "logioptions", "logi options", "logitech", "icue", "corsair", "steelseries", "hyperx", "roccat", "glorious", "wootility", "redragon", "elgato", "streamdeck", "stream deck", "wacom", "xp-pen", "pentablet",
+            "huion", "voicemeeter", "focusrite", "soundblaster", "sound blaster", "displaylink", "epson", "canon", "brother", "brstmon", "eptnk", "hpprint", "scansnap",
+        ],
+    ),
+    (Stays::Safety, &["vpn", "wireguard", "cloudflare warp"]),
+    (Stays::Updates, &["sunjavaupdatesched", "jusched"]),
+];
+
+/// Sécurité, son, pavé tactile, touches et outils du constructeur, aide à la lecture : jamais
+/// proposés. Un antivirus coupé au démarrage laisserait le PC sans protection.
 const KEEP: &[&str] = &[
     "securityhealth", "vanguard", "vgtray", "rtkaud", "rthdv", "realtek", "waves", "nahimic", "dolby", "dts", "synaptics",
     "syntp", "etdctrl", "elan", "touchpad", "hotkey", "nvbackend", "nvidia", "radeon", "amdrs", "igfx", "intel", "asus",
-    "armoury", "lenovo", "omen", "hpseu", "nitro", "predator", "acer", "msicenter", "dell", "alienware", "gigabyte",
-    "razer", "plein regime", "pleinregime", "windowsdefender", "bitlocker", "microsoft.sechealthui",
+    "armoury", "lenovo", "omen", "hpseu", "nitro", "predator", "acer", "msicenter", "msi center", "dragoncenter", "dell", "alienware", "gigabyte",
+    "razer", "plein regime", "pleinregime", "windowsdefender", "bitlocker", "microsoft.sechealthui", "conexant", "cxaudio", "cirrus",
+    "avastui", "avast antivirus", "avgui", "avg antivirus", "avira", "avgnt", "norton", "symantec", "mcafee", "mcui", "kaspersky", "avp.exe", "bitdefender", "bdagent", "ecmds", "egui.exe", "eset security",
+    "malwarebytes", "mbam", "sophos", "f-secure", "fsecure", "trendmicro", "trend micro", "panda security", "psunmain", "comodo", "zonealarm", "webroot", "wrsa", "gdata", "g data", "bullguard", "totalav", "emsisoft",
+    "nvda", "jaws", "zoomtext", "supernova",
 ];
 
 /// Programme désigné par une ligne de commande. Discord et Teams passent par un
@@ -445,12 +497,12 @@ fn readable(name: &str) -> String {
     last.trim().to_string()
 }
 
-fn describe(name: &str, exe: &str) -> (String, bool) {
+/// Son nom lisible, et ce qu'on perdrait en la coupant.
+fn describe(name: &str, exe: &str) -> (String, Stays) {
     let (n, e) = (name.to_lowercase(), exe.to_lowercase());
-    KNOWN
-        .iter()
-        .find(|k| n.starts_with(k.0) || e.starts_with(k.0))
-        .map_or_else(|| (readable(name), false), |k| (k.1.to_string(), k.2))
+    let label = KNOWN.iter().find(|k| n.starts_with(k.0) || e.starts_with(k.0)).map_or_else(|| readable(name), |k| k.1.to_string());
+    let stays = LEFT_ON.iter().find(|l| l.1.iter().any(|k| n.contains(k) || e.contains(k))).map_or(Stays::No, |l| l.0);
+    (label, stays)
 }
 
 fn kept(name: &str, exe: &str) -> bool {
@@ -461,8 +513,8 @@ fn kept(name: &str, exe: &str) -> bool {
 fn startup_all() -> Vec<Startup> {
     let mut out: Vec<Startup> = vec![];
     let mut push = |name: String, exe: String, on: bool, place: Place| {
-        let (label, light) = describe(&name, &exe);
-        out.push(Startup { name, label, exe, on, light, memory: 0, place });
+        let (label, stays) = describe(&name, &exe);
+        out.push(Startup { name, label, exe, on, stays, memory: 0, place });
     };
     let approved = |machine: bool, path: &str, name: &str| {
         // Premier octet pair : activée. Absente : activée aussi.
@@ -509,6 +561,11 @@ fn startup_all() -> Vec<Startup> {
 }
 
 impl Startup {
+    /// « Tout couper » s'en charge-t-il ?
+    pub fn cuttable(&self) -> bool {
+        self.on && self.stays == Stays::No
+    }
+
     /// Une même appli peut se lancer de deux façons : chacune a sa fiche.
     fn key(&self) -> String {
         match &self.place {
@@ -585,7 +642,7 @@ pub fn read() -> State {
 /// Reste-t-il quelque chose que « Tout couper » peut couper ?
 pub fn left() -> bool {
     let s = read();
-    FEATURES.iter().zip(&s.features).any(|(f, on)| on.0 && f.page.is_empty()) || s.startup.iter().any(|s| s.on && s.light)
+    FEATURES.iter().zip(&s.features).any(|(f, on)| on.0 && f.page.is_empty()) || s.startup.iter().any(Startup::cuttable)
 }
 
 /// Coupe tout ce qui peut l'être sans rien perdre. Renvoie le nombre de coupés, et le nom de
@@ -593,7 +650,7 @@ pub fn left() -> bool {
 pub fn lighten() -> (usize, Vec<String>) {
     let s = read();
     let a = FEATURES.iter().zip(&s.features).filter(|(_, f)| f.0).map(|(f, _)| (f.set(false), fixe(f.title).to_string()));
-    let b = s.startup.iter().filter(|s| s.on && s.light).map(|s| (s.set(false), fixe(&s.label).to_string()));
+    let b = s.startup.iter().filter(|s| s.cuttable()).map(|s| (s.set(false), fixe(&s.label).to_string()));
     let (ok, non): (Vec<_>, Vec<_>) = a.chain(b).partition(|r| r.0);
     (ok.len(), non.into_iter().map(|r| r.1).collect())
 }
@@ -610,10 +667,18 @@ pub fn restore_all() -> usize {
 pub fn self_check() -> bool {
     program("\"C:\\Users\\a\\AppData\\Local\\Discord\\Update.exe\" --processStart Discord.exe") == "Discord.exe"
         && program("C:\\Program Files\\Steam\\steam.exe -silent") == "steam.exe"
-        && describe("5319275A.WhatsAppDesktop_cv1g1gvanyjgm", "") == ("WhatsApp".to_string(), false)
-        && describe("GoogleChromeAutoLaunch_1234", "chrome.exe") == ("Chrome préchargé".to_string(), true)
+        && describe("5319275A.WhatsAppDesktop_cv1g1gvanyjgm", "") == ("WhatsApp".to_string(), Stays::No)
+        && describe("GoogleChromeAutoLaunch_1234", "chrome.exe") == ("Chrome préchargé".to_string(), Stays::No)
+        && describe("Medal", "Medal.exe") == ("Medal".to_string(), Stays::No)
+        && describe("OneDrive", "OneDrive.exe") == ("OneDrive".to_string(), Stays::Files)
+        && describe("EPLTarget\\P0000", "EPSON Status Monitor.exe").1 == Stays::Device
+        && describe("SunJavaUpdateSched", "jusched.exe") == ("Java".to_string(), Stays::Updates)
         && readable("Contoso.SuperOutil_abc") == "SuperOutil"
         && readable("Mon Outil.lnk") == "Mon Outil"
         && kept("Riot Vanguard", "vgtray.exe")
+        && describe("com.adobe.creativecloud", "Creative Cloud.exe").1 == Stays::No
+        && kept("AvastUI.exe", "AvLaunch.exe")
+        && kept("Malwarebytes Windows Notification", "mbamtray.exe")
+        && !kept("AvastBrowserAutoLaunch_12", "AvastBrowser.exe")
         && !kept("Discord", "Discord.exe")
 }

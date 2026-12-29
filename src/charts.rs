@@ -118,7 +118,7 @@ pub fn courbe(ui: &mut Ui, r: Rect, v: &[(f32, f32)], duree_vue: f32, col: Color
         p.circle_filled(q, 4.0, BLANC);
         let val = (r.bottom() - q.y) / r.height() * 100.0;
         let ago = ((r.right() - q.x) / pas).round();
-        resp.on_hover_text_at_pointer(RichText::new(dire!("{val:.0} %, il y a {ago:.0} s", "{val:.0} %, {ago:.0} s ago")).font(moyen(PETIT)));
+        resp.on_hover_text_at_pointer(RichText::new(dire!("{val:.0} °C, il y a {ago:.0} s", "{val:.0} °C, {ago:.0} s ago")).font(moyen(PETIT)));
     }
 }
 

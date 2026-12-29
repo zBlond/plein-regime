@@ -11,8 +11,9 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FILETIME};
 use windows_sys::Win32::System::Diagnostics::Etw::*;
+use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 
 use crate::win::wide;
 
@@ -36,8 +37,13 @@ const HITCH_RATIO: f64 = 2.5;
 const SAME_HITCH: i64 = 10_000_000;
 /// Au-delà, c'est une pause ou un chargement.
 const PAUSE: i64 = 20_000_000;
-/// Le lancement du jeu ne compte pas : il saccade toujours.
+/// La première minute passée devant le jeu ne compte pas : le lancement saccade toujours.
 const WARM_UP: i64 = 600_000_000;
+/// Un jeu qui revient au premier plan se remet en route : ses à-coups viennent du changement
+/// de fenêtre.
+const COME_BACK: i64 = 50_000_000;
+/// Durées des saccades, en centaines de ns, pour le journal.
+const LONG: [i64; 3] = [700_000, 1_000_000, 2_000_000];
 
 struct Flux {
     last: i64,
@@ -45,19 +51,37 @@ struct Flux {
     frames: u64,
     total: i64,
     recent: u32,
-    first: i64,
+    /// Temps passé devant le jeu.
+    seen: i64,
     /// Durée habituelle d'une image, tenue à jour.
     usual: f64,
     hitches: u32,
     last_hitch: i64,
+    /// L'image la plus longue de la saccade en cours.
+    longest: i64,
+    /// Saccades de moins de 70 ms, de 70 à 100, de 100 à 200, et au-delà.
+    lengths: [u32; 4],
     /// Temps pendant lequel on a guetté les saccades.
     watched: i64,
+}
+
+impl Flux {
+    /// Range la saccade qui vient de finir selon sa durée.
+    fn close_hitch(&mut self) {
+        if self.longest > 0 {
+            self.lengths[LONG.iter().filter(|l| self.longest >= **l).count()] += 1;
+            self.longest = 0;
+        }
+    }
 }
 
 struct State {
     pids: Vec<u32>,
     /// Le jeu est derrière une autre fenêtre : beaucoup ralentissent exprès, ça ne compte pas.
     away: bool,
+    /// Heure du dernier retour au premier plan. Windows livre les images avec jusqu'à une
+    /// seconde de retard : celles d'avant le retour ne comptent pas non plus.
+    back: i64,
     /// (processus, source, fenêtre de rendu)
     flows: HashMap<(u32, u8, u64), Flux>,
     polled: Instant,
@@ -75,43 +99,54 @@ fn record(pid: u32, source: u8, key: u64, stamp: i64) {
     if !s.pids.contains(&pid) {
         return;
     }
-    let away = s.away;
+    let (away, back) = (s.away, s.back);
     let f = s.flows.entry((pid, source, key)).or_insert_with(|| Flux {
         last: 0,
         bins: vec![0; BINS],
         frames: 0,
         total: 0,
         recent: 0,
-        first: stamp,
+        seen: 0,
         usual: 0.0,
         hitches: 0,
         last_hitch: 0,
+        longest: 0,
+        lengths: [0; 4],
         watched: 0,
     });
-    let dt = stamp - f.last;
-    f.last = stamp;
     f.recent += 1;
-    if away {
+    if away || stamp < back {
+        // La première image du retour mesurerait toute l'absence.
+        f.last = 0;
         return;
     }
-    if dt > 0 && dt < PAUSE {
+    if stamp <= f.last {
+        // Arrivée dans le désordre : la compter ferait un faux trou juste après.
+        return;
+    }
+    let dt = if f.last > 0 { stamp - f.last } else { PAUSE };
+    f.last = stamp;
+    if dt < PAUSE {
         let d = dt as f64;
+        f.seen += dt;
         if f.usual == 0.0 {
             f.usual = d;
         }
-        if stamp - f.first > WARM_UP {
+        if f.seen > WARM_UP && stamp - back > COME_BACK {
             f.watched += dt;
             if dt >= HITCH && d >= HITCH_RATIO * f.usual {
                 if stamp - f.last_hitch > SAME_HITCH {
+                    f.close_hitch();
                     f.hitches += 1;
                 }
+                f.longest = f.longest.max(dt);
                 f.last_hitch = stamp;
             }
         }
         f.usual = f.usual * 0.95 + d.min(4.0 * f.usual) * 0.05;
     }
     let bin = (dt / 1000) as usize; // unités de 100 ns → dixièmes de ms
-    if dt > 0 && bin < BINS {
+    if bin < BINS {
         f.bins[bin] += 1;
         f.frames += 1;
         f.total += dt;
@@ -210,7 +245,7 @@ impl Fps {
     pub fn start(pids: Vec<u32>) -> Result<Fps, u32> {
         stop_leftover();
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(State { pids, away: false, flows: HashMap::new(), polled: Instant::now() });
+            Some(State { pids, away: false, back: 0, flows: HashMap::new(), polled: Instant::now() });
         unsafe {
             let mut p = properties();
             let mut h = CONTROLTRACE_HANDLE { Value: 0 };
@@ -252,8 +287,19 @@ impl Fps {
     /// Dit si le jeu est derrière une autre fenêtre : ses images ne comptent plus.
     pub fn away(&self, on: bool) {
         if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            set_away(s, on);
+            set_away(s, on, now());
         }
+    }
+
+    /// Durée des saccades, pour le journal. Vide s'il n'y en a pas.
+    pub fn lengths(&self) -> String {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = g.as_mut() else { return String::new() };
+        let Some(key) = pick_key(&s.flows) else { return String::new() };
+        let f = s.flows.get_mut(&key).unwrap();
+        f.close_hitch();
+        let [a, b, c, d] = f.lengths;
+        if f.hitches == 0 { String::new() } else { format!("moins de 70 ms : {a}, de 70 à 100 : {b}, de 100 à 200 : {c}, plus : {d}") }
     }
 
     /// Saccades depuis le début.
@@ -279,19 +325,29 @@ impl Fps {
     }
 }
 
-fn set_away(s: &mut State, on: bool) {
+fn set_away(s: &mut State, on: bool, now: i64) {
     if s.away && !on {
-        // La première image du retour mesurerait toute l'absence.
-        s.flows.values_mut().for_each(|f| f.last = 0);
+        s.back = now;
     }
     s.away = on;
 }
 
+/// L'heure de Windows, dans l'unité des images reçues : centaines de ns.
+fn now() -> i64 {
+    let mut t: FILETIME = unsafe { zeroed() };
+    unsafe { GetSystemTimePreciseAsFileTime(&mut t) };
+    ((t.dwHighDateTime as i64) << 32) | t.dwLowDateTime as i64
+}
+
 /// Le flux principal du jeu. Les sources DirectX passent avant le noyau, qui
 /// compterait les mêmes images une deuxième fois.
-fn pick(flows: &HashMap<(u32, u8, u64), Flux>) -> Option<&Flux> {
+fn pick_key(flows: &HashMap<(u32, u8, u64), Flux>) -> Option<(u32, u8, u64)> {
     let best = |kernel: bool| flows.iter().filter(|((_, s, _), _)| (*s == 2) == kernel).max_by_key(|(_, f)| f.frames);
-    best(false).filter(|(_, f)| f.frames > 60).or_else(|| best(true)).map(|(_, f)| f)
+    best(false).filter(|(_, f)| f.frames > 60).or_else(|| best(true)).map(|(k, _)| *k)
+}
+
+fn pick(flows: &HashMap<(u32, u8, u64), Flux>) -> Option<&Flux> {
+    flows.get(&pick_key(flows)?)
 }
 
 fn score_of(f: &Flux) -> Score {
@@ -314,6 +370,11 @@ impl Drop for Fps {
     fn drop(&mut self) {
         let mut p = properties();
         unsafe { ControlTraceW(self.session, null(), p.as_mut_ptr() as _, EVENT_TRACE_CONTROL_STOP) };
+        // Une image perdue en route laisse un trou qui ressemble à une saccade.
+        let end = unsafe { &*(p.as_ptr() as *const EVENT_TRACE_PROPERTIES) };
+        if end.EventsLost + end.RealTimeBuffersLost > 0 {
+            crate::config::log(&format!("  mesure des images : {} images et {} paquets perdus", end.EventsLost, end.RealTimeBuffersLost));
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -323,7 +384,7 @@ impl Drop for Fps {
 
 /// Essai sans Windows réel : 60 images/s avec 2 % d'images lentes.
 pub fn self_check() -> Score {
-    *STATE.lock().unwrap() = Some(State { pids: vec![7], away: false, flows: HashMap::new(), polled: Instant::now() });
+    *STATE.lock().unwrap() = Some(State { pids: vec![7], away: false, back: 0, flows: HashMap::new(), polled: Instant::now() });
     let mut t = 1_000_000i64;
     for i in 0..6000 {
         t += if i % 50 == 0 { 500_000 } else { 166_667 };
@@ -337,28 +398,56 @@ pub fn self_check() -> Score {
     s
 }
 
-/// Dix minutes à 60 images par seconde, avec une image de 130 ms toutes les dix secondes,
-/// puis cinq minutes hors du jeu à 8 images par seconde : 54 saccades, et une moyenne intacte.
+/// Une minute et demie au lancement, dont une hors du jeu, puis dix minutes à 60 images par
+/// seconde avec une image de 130 ms toutes les dix secondes, et trois allers-retours vers une
+/// autre fenêtre. Seules les saccades du jeu comptent, et la moyenne reste intacte.
 pub fn hitch_check() -> bool {
-    *STATE.lock().unwrap() = Some(State { pids: vec![7], away: false, flows: HashMap::new(), polled: Instant::now() });
+    *STATE.lock().unwrap() = Some(State { pids: vec![7], away: false, back: 0, flows: HashMap::new(), polled: Instant::now() });
     let mut t = 1_000_000i64;
-    for i in 1..36_000 {
-        // Deux images lentes de suite : une seule saccade.
-        t += if i % 600 < 2 { 1_300_000 } else { 166_667 };
-        record(7, 0, 1, t);
+    let play = |t: &mut i64, frames: i32, every: i32| {
+        for i in 1..=frames {
+            // Deux images lentes de suite : une seule saccade.
+            *t += if every > 0 && i > 1 && i % every < 2 { 1_300_000 } else { 166_667 };
+            record(7, 0, 1, *t);
+        }
+    };
+    // Hors du jeu, il ralentit à 8 images par seconde. Windows livre la dernière seconde
+    // après le retour, et le jeu se remet en route avec trois à-coups.
+    let leave = |t: &mut i64, secs: i64| {
+        set_away(STATE.lock().unwrap().as_mut().unwrap(), true, *t);
+        (0..(secs - 1) * 8).for_each(|_| {
+            *t += 1_250_000;
+            record(7, 0, 1, *t);
+        });
+        set_away(STATE.lock().unwrap().as_mut().unwrap(), false, *t + 10_000_000);
+        (0..8).for_each(|_| {
+            *t += 1_250_000;
+            record(7, 0, 1, *t);
+        });
+        for _ in 0..3 {
+            *t += 3_000_000;
+            record(7, 0, 1, *t);
+            play(t, 80, 0);
+        }
+    };
+    play(&mut t, 900, 0);
+    leave(&mut t, 60);
+    // Le monde se charge : quinze secondes de jeu seulement, ça ne compte pas encore.
+    play(&mut t, 1200, 100);
+    play(&mut t, 1800, 0);
+    let before = pick(&STATE.lock().unwrap().as_ref().unwrap().flows).map_or(9, |f| f.hitches);
+    for _ in 0..3 {
+        play(&mut t, 12_000, 600);
+        leave(&mut t, 30);
     }
-    set_away(STATE.lock().unwrap().as_mut().unwrap(), true);
-    for _ in 0..2400 {
-        t += 1_250_000;
-        record(7, 0, 1, t);
-    }
-    set_away(STATE.lock().unwrap().as_mut().unwrap(), false);
-    for _ in 0..600 {
-        t += 166_667;
-        record(7, 0, 1, t);
-    }
+    // Une image en retard sur les autres ne fait pas de faux trou.
+    record(7, 0, 1, t - 5_000_000);
+    play(&mut t, 600, 0);
     let mut g = STATE.lock().unwrap();
-    let s = score_of(pick(&g.as_ref().unwrap().flows).unwrap());
+    let f = g.as_mut().unwrap().flows.get_mut(&(7, 0, 1)).unwrap();
+    f.close_hitch();
+    let s = score_of(f);
+    let sorted = f.lengths == [0, 0, s.hitches.unwrap_or(0), 0];
     *g = None;
-    s.hitches.is_some_and(|h| (52..=55).contains(&h)) && (s.avg - 59.0).abs() < 1.5 && (500..=570).contains(&s.watched)
+    before == 0 && s.hitches.is_some_and(|h| (58..=61).contains(&h)) && sorted && (s.avg - 58.0).abs() < 2.0 && (590..=640).contains(&s.watched)
 }

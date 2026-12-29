@@ -334,7 +334,10 @@ const IVOIRE: Color32 = Color32::from_rgb(0xEE, 0xF0, 0xF4);
 /// est dosée plus bas : le texte blanc garde un contraste de 5. Seule l'action principale a
 /// la couleur pleine.
 fn teinte(c: &Charte, h: f32) -> Color32 {
-    let mut k = if c.glace.is_some() { 0.32 } else { 0.50 };
+    dose(c, if c.glace.is_some() { 0.32 } else { 0.50 }, h)
+}
+
+fn dose(c: &Charte, mut k: f32, h: f32) -> Color32 {
     let fond = |k: f32| mix(Color32::from_rgb(0x1D, 0x1E, 0x22), c.accent, k);
     while k > 0.2 && lumiere(fond(k)) > 0.15 {
         k -= 0.02;
@@ -343,7 +346,7 @@ fn teinte(c: &Charte, h: f32) -> Color32 {
 }
 
 /// Icône posée sur le verre teinté.
-fn sur_teinte(accent: Color32) -> Color32 {
+pub fn sur_teinte(accent: Color32) -> Color32 {
     mix(accent, Color32::WHITE, 0.50)
 }
 
@@ -351,13 +354,25 @@ fn sur_teinte(accent: Color32) -> Color32 {
 /// bord fin de la couleur vive. `h` : survol.
 fn choix(p: &Painter, r: Rect, [t, h]: [f32; 2], haut: f32, presse: bool) -> Rect {
     let ch = charte(p.ctx());
-    let accent = ch.accent;
     let r = relief_doux(p, r, mix(mix(blanc(24), blanc(42), h), teinte(&ch, h), t), haut, presse, 0.49 + 0.09 * t);
+    bord_vif(p, r, ch.accent, t);
+    r
+}
+
+/// Bouton de l'action principale.
+fn teinte_vive(p: &Painter, r: Rect, h: f32, presse: bool) -> Rect {
+    let ch = charte(p.ctx());
+    let r = relief_doux(p, r, dose(&ch, 0.62, h), 3.5, presse, 0.62);
+    bord_vif(p, r, ch.accent, 1.0);
+    r
+}
+
+/// Bord fin de la couleur vive.
+fn bord_vif(p: &Painter, r: Rect, accent: Color32, t: f32) {
     if t > 0.0 {
         let bord = |y: f32| mix(accent, Color32::WHITE, 0.22 * (-y).max(0.0)).gamma_multiply((0.66 + 0.10 * -y) * t);
         anneau(p, r, r.height().min(r.width()) / 2.0, &[(0.1, 0.0), (-0.6, 0.0), (-1.2, 0.0), (-1.9, 0.0)], |v, i| if i == 0 || i == 3 { Color32::TRANSPARENT } else { bord(v.y) });
     }
-    r
 }
 
 /// Voile posé sur l'image du jeu : sombre à gauche, sous le texte, et rien à droite.
@@ -564,6 +579,11 @@ pub fn texte(ui: &mut Ui, s: &str, f: FontId, c: Color32) -> Response {
     ui.add(Label::new(RichText::new(s).font(f).color(c)).wrap())
 }
 
+/// Une ligne, coupée si elle dépasse. La phrase entière vient alors au survol.
+pub fn texte_court(ui: &mut Ui, s: &str, f: FontId, c: Color32) {
+    ui.add(Label::new(RichText::new(s).font(f).color(c)).truncate());
+}
+
 /// Hauteur de la ligne de titre. La même partout : d'une carte à l'autre, les titres sont
 /// alignés, et les boutons à droite aussi.
 pub const TITRE_H: f32 = 32.0;
@@ -648,17 +668,23 @@ pub fn bouton(ui: &mut Ui, ico: &str, libelle: &str, genre: Genre, haut: f32, ac
     let accent = charte(ui.ctx()).accent;
     let p = ui.painter();
     let (fond, c) = match genre {
-        Genre::Plein if actif => (mix(accent, Color32::WHITE, h * 0.10), sur(accent)),
+        Genre::Plein if actif => (blanc(0), BLANC),
         Genre::Fume => (mix(ARDOISE, ARDOISE_VIVE, h), if actif { BLANC } else { blanc(186) }),
         _ => (mix(blanc(24), blanc(42), h), if actif { BLANC } else { discret() }),
     };
-    let rc = if actif { relief(p, rect, fond, 3.5, presse) } else { plat(p, rect, fond) };
+    let rc = match genre {
+        // L'action principale : le verre teinté d'un élément choisi, plus soutenu. En couleur
+        // pleine, elle écrasait le reste de la page.
+        Genre::Plein if actif => teinte_vive(p, rect, h, presse),
+        _ if actif => relief(p, rect, fond, 3.5, presse),
+        _ => plat(p, rect, fond),
+    };
     if genre == Genre::Fume {
         lisere(p, rc, k, LISERE_FUME);
     }
     let mut x = rc.center().x - interieur / 2.0;
     if gi.is_some() {
-        icone(p, x, rc.center().y, ico, taille + 2.0, c);
+        icone(p, x, rc.center().y, ico, taille + 2.0, if genre == Genre::Plein && actif { sur_teinte(accent) } else { c });
         x += w_ico + gap;
     }
     mot(p, x, rc.center().y, g, fort(taille), c);
@@ -685,6 +711,13 @@ pub fn rond(ui: &mut Ui, ico: &str, aide: &str, genre: Genre) -> Response {
     bulle(r, aide)
 }
 
+/// Marge entre un élément et la barre dessinée qui le porte, en points d'écran entiers : la
+/// même dessus et dessous. Sinon chacun s'arrondit de son côté, et l'œil voit la différence.
+fn marge(ctx: &Context, m: f32) -> f32 {
+    let point = ctx.pixels_per_point();
+    (m * point).round() / point
+}
+
 /// Choix en segments. Renvoie l'indice cliqué.
 pub fn segments(ui: &mut Ui, id: &str, choix: &[(&str, String)], actuel: usize, haut: f32) -> Option<usize> {
     let gal: Vec<_> = choix
@@ -704,21 +737,24 @@ pub fn segments(ui: &mut Ui, id: &str, choix: &[(&str, String)], actuel: usize, 
     };
     let larg: Vec<f32> = gal.iter().map(|x| large(x) + 30.0).collect();
     let (rect, _) = ui.allocate_exact_size(vec2(larg.iter().sum::<f32>() + 8.0, haut), Sense::hover());
-    // Une barre de verre en relief, sur laquelle glisse le choix, un cran plus haut.
-    relief(ui.painter(), rect, blanc(24), 3.0, false);
-    let mut xs = vec![rect.left() + 4.0];
+    // Une barre de verre en relief, sur laquelle glisse le choix, un cran plus haut. Tout se
+    // place d'après la barre dessinée, posée sur des points d'écran entiers : la marge est
+    // alors la même dessus et dessous, quelle que soit la taille de la fenêtre.
+    let rect = relief(ui.painter(), rect, blanc(24), 3.0, false);
+    let marge = marge(ui.ctx(), 4.0);
+    let mut xs = vec![rect.left() + marge];
     larg.iter().for_each(|w| xs.push(xs.last().unwrap() + w));
     let a = actuel.min(choix.len() - 1);
     let k = ui.id().with(id);
     let x0 = ui.ctx().animate_value_with_time(k.with("x"), xs[a] - rect.left(), 0.18) + rect.left();
     let w0 = ui.ctx().animate_value_with_time(k.with("w"), larg[a], 0.18);
-    let ph = haut - 8.0;
-    let choisi = Rect::from_min_size(pos2(x0, rect.top() + 4.0), vec2(w0, ph));
+    let ph = rect.height() - 2.0 * marge;
+    let choisi = Rect::from_min_size(pos2(x0, rect.top() + marge), vec2(w0, ph));
     let accent = charte(ui.ctx()).accent;
     self::choix(ui.painter(), choisi, [1.0, 0.0], 2.5, false);
     let mut out = None;
     for (i, (gi, g)) in gal.into_iter().enumerate() {
-        let cell = Rect::from_min_size(pos2(xs[i], rect.top() + 4.0), vec2(larg[i], ph));
+        let cell = Rect::from_min_size(pos2(xs[i], rect.top() + marge), vec2(larg[i], ph));
         let r = ui.interact(cell, k.with(i), Sense::click());
         let sel = ui.ctx().animate_bool_with_time(k.with(("s", i)), i == a, 0.16);
         let h = survol(ui, &r);
@@ -769,14 +805,15 @@ pub fn interrupteur(ui: &mut Ui, on: &mut bool, l: Ligne) -> bool {
     let accent = charte(ui.ctx()).accent;
     let p = ui.painter();
     let piste = Rect::from_min_size(pos2(rect.left(), rect.center().y - 11.0), vec2(40.0, 22.0));
-    let bille = Rect::from_center_size(pos2(piste.left() + 11.0 + 18.0 * t, piste.center().y), Vec2::splat(18.0));
+    let m = marge(ui.ctx(), 2.0);
+    let bille = |b: Rect| Rect::from_min_size(b.min + vec2(m + (b.width() - b.height()) * t, m), Vec2::splat(b.height() - 2.0 * m));
     if actif {
         let h = survol(ui, &r);
-        relief(p, piste, mix(mix(blanc(36), blanc(52), h), mix(accent, Color32::WHITE, h * 0.10), t), 2.5, false);
-        relief(p, bille, IVOIRE, 2.0, false);
+        let b = relief(p, piste, mix(mix(blanc(36), blanc(52), h), mix(accent, Color32::WHITE, h * 0.10), t), 2.5, false);
+        relief(p, bille(b), IVOIRE, 2.0, false);
     } else {
-        plat(p, piste, blanc(16));
-        pilule(p, bille.shrink(1.0), blanc(96));
+        let b = plat(p, piste, blanc(16));
+        pilule(p, bille(b).shrink(1.0), blanc(96));
     }
     let x = piste.right() + 14.0;
     let v = p.text(rect.right_center(), Align2::RIGHT_CENTER, l.valeur, corps(PETIT), discret());
@@ -813,7 +850,8 @@ pub fn boutons_fenetre(ui: &mut Ui, agrandie: bool) -> Option<usize> {
     let mut out = None;
     let agrandir = if agrandie { (ico::COPY, mot("Reprendre sa taille", "Restore")) } else { (ico::SQUARE, mot("Agrandir", "Maximize")) };
     for (i, (signe, nom)) in [(ico::MINUS, mot("Réduire", "Minimize")), agrandir, (ico::X, mot("Fermer", "Close"))].into_iter().enumerate() {
-        let c = Rect::from_min_size(pos2(b.left() + 3.0 + L * i as f32, b.top() + 3.0), vec2(L, H - 6.0));
+        let m = marge(ui.ctx(), 3.0);
+        let c = Rect::from_min_size(pos2(b.left() + 3.0 + L * i as f32, b.top() + m), vec2(L, b.height() - 2.0 * m));
         let x = ui.interact(c, ui.id().with(("fenêtre", i)), Sense::click());
         let h = survol(ui, &x);
         let p = ui.painter();

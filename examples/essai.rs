@@ -1,5 +1,5 @@
 //! Essai complet sous console : applique, vérifie, rétablit, compare.
-use pleinregime::{apps, art, config::Config, engine::*, fps, games, history, images, laptop, limits, metrics, ram, tidy, trace, upscale, win};
+use pleinregime::{apps, art, config::Config, engine::*, fps, games, health, history, images, laptop, limits, metrics, ram, store, tidy, trace, upscale, win};
 use std::time::{Duration, Instant};
 
 fn reg(path: &str, name: &str) -> String {
@@ -47,6 +47,24 @@ fn main() {
         println!("mémoire {:?}", win::memory());
         return;
     }
+    if arg == "etat" {
+        println!("appels par nom {} calculs {} ménage {}", health::call_check(), health::self_check(), health::sweep_check());
+        health::trial().iter().for_each(|l| println!("{l}"));
+        println!("{}", store::trial());
+        return;
+    }
+    if arg == "appli" {
+        // Une seule appli, la première proposée.
+        match store::upgrades().unwrap_or_default().first() {
+            Some(u) => println!("{u:?} : {:?}", store::upgrade(u)),
+            None => println!("aucune appli à mettre à jour"),
+        }
+        return;
+    }
+    if arg == "installe" {
+        println!("{}", health::trial_install());
+        return;
+    }
     if arg == "calculs" {
         println!("images: {:?}", fps::self_check());
         println!("moteurs: {} dates: {} présence: {} cadrage: {}", metrics::self_check(), history::self_check(), self_check(), images::self_check());
@@ -58,6 +76,7 @@ fn main() {
         println!("saccades: {} déroulé: {} mise à jour: {} rangement: {} anticheat: {} noms: {} famille: {}", fps::hitch_check(), trace::self_check(), pleinregime::update::self_check(), pleinregime::update::rangement_check(), games::guard_check(), games::names_check(), win::family_check());
         println!("pc: {:?} portable {} geste {:?} pages lues {:?}", laptop::model(), win::is_laptop(), laptop::tip(), win::pages_read());
         println!("carte: {:?} écrans: {}", metrics::card(), win::screen_count());
+        println!("état du pc: {} appels par nom: {} ménage: {}", health::self_check(), health::call_check(), health::sweep_check());
         println!("images par seconde: {:?}", fps::Fps::start(vec![1]).map(|f| f.score()));
         let mut p = metrics::Probe::new(&metrics::card());
         std::thread::sleep(Duration::from_secs(1));
@@ -101,7 +120,7 @@ fn main() {
                 println!("  {} actif={} mémoire={}", f.title, e.0, e.1);
             }
             for a in &s.startup {
-                println!("  démarrage : {} actif={} conseillé={}", a.label, a.on, a.light);
+                println!("  démarrage : {} actif={} reste={:?}", a.label, a.on, a.stays);
             }
             println!("  gardées {} changements {}", s.kept, s.changed);
         };
@@ -175,7 +194,7 @@ fn main() {
     let e = Engine::default();
     e.update(&Config::default(), &[]);
     e.observe(|| {});
-    e.start(g, if arg == "temoin" { Run::Witness } else { Run::Launch });
+    e.start(g, if arg == "temoin" { Run::Quiet } else { Run::Boost });
     println!("en jeu: {}", attendre(&e, Phase::Playing, 60));
     std::thread::sleep(Duration::from_secs(1));
     println!("PENDANT\n{}", photo().join("\n"));

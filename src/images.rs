@@ -382,8 +382,10 @@ pub fn prepare(g: &Game, chosen: Option<&str>, full: bool) -> Look {
         Some(i) if large(&i) => (Some(i), None),
         i => (None, i),
     };
-    let good = own.or(good).or_else(|| open(&art::kept(g)));
-    let poor = good.is_none();
+    // Sans image à soi ni sur le PC, l'officielle : à demander, ou à rafraîchir si elle date.
+    let good = own.or(good);
+    let poor = good.is_none() && art::due(g);
+    let good = good.or_else(|| open(&art::kept(g)));
     let art = good.or(small).or_else(|| open(&g.cover));
     let hue = art.as_ref().and_then(dominant).or_else(|| icon.as_ref().and_then(dominant));
     let (h, s) = hue.unwrap_or_else(|| neutral(g));

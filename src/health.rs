@@ -1,0 +1,915 @@
+//! État du PC : mises à jour, pilotes, sécurité, disque, redémarrage.
+//!
+//! Regarder ne change rien : les mises à jour en attente viennent
+//! de la dernière recherche faite par Windows. Seule la liste des applis à mettre à jour passe
+//! par Internet : c'est winget, l'outil de Microsoft, qui la demande. Sur demande, `repair` installe ce que Windows
+//! propose, avec l'outil de Windows lui-même. Il laisse de côté les pilotes d'appareils qui
+//! marchent, les micrologiciels (BIOS) et les changements de version de Windows : là, le
+//! risque dépasse le gain.
+
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use windows_sys::core::GUID;
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows_sys::Win32::Foundation::{SysAllocString, SysFreeString, SysStringLen, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Com::{CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows_sys::Win32::System::SecurityCenter::*;
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+use winreg::RegKey;
+
+use crate::config::log;
+use crate::engine::gb;
+use crate::langue::{anglais, mot};
+use crate::store::{self, Outcome, Upgrade};
+use crate::wear;
+use crate::win::{self, wide};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Good,
+    /// Rien de cassé, mais bon à savoir.
+    Hint,
+    /// À régler.
+    Bad,
+    /// Windows n'a pas répondu, ou la recherche n'est pas finie.
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct Check {
+    pub title: &'static str,
+    pub level: Level,
+    pub text: String,
+    /// Page à ouvrir pour le régler à la main : nom du bouton, cible, options.
+    pub open: Option<(&'static str, String, &'static str)>,
+}
+
+impl Check {
+    fn new(title: &'static str, level: Level, text: impl Into<String>) -> Check {
+        Check { title, level, text: text.into(), open: None }
+    }
+    fn silent(title: &'static str) -> Check {
+        Check::new(title, Level::Unknown, mot("Windows n'a pas répondu.", "Windows did not answer."))
+    }
+    fn open(mut self, name: &'static str, target: impl Into<String>, args: &'static str) -> Check {
+        self.open = Some((name, target.into(), args));
+        self
+    }
+}
+
+/// Ce que « Tout régler » peut faire tout seul.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Todo {
+    pub updates: usize,
+    /// Appareils en panne, pour lesquels chercher un pilote.
+    pub devices: Vec<String>,
+    pub apps: Vec<Upgrade>,
+    /// Fichiers temporaires à supprimer, en octets.
+    pub temp: u64,
+}
+
+impl Todo {
+    pub fn is_empty(&self) -> bool {
+        *self == Todo::default()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub checks: Vec<Check>,
+    pub todo: Todo,
+}
+
+const UPDATES: &str = "ms-settings:windowsupdate";
+
+fn see() -> &'static str {
+    mot("Ouvrir", "Open")
+}
+
+/// Regarde tout. `tried` : une réparation vient d'être tentée, on ne la repropose pas pour un
+/// appareil resté en panne. Peut prendre plusieurs secondes.
+pub fn look(tried: bool) -> Report {
+    #[cfg(feature = "demo")]
+    if std::env::var("PR_ETAT").is_ok() {
+        return false_report(tried);
+    }
+    let mut todo = Todo::default();
+    // Les deux recherches longues se font en même temps.
+    let apps = std::thread::spawn(store::upgrades);
+    let (disk, temp) = disk();
+    todo.temp = temp;
+    let faulty = faulty();
+    if let (Some(l), false) = (&faulty, tried) {
+        todo.devices.clone_from(l);
+    }
+    let (updates, n) = updates();
+    todo.updates = n;
+    let apps = apps.join().ok().flatten();
+    let app = applis(apps.as_deref(), tried);
+    if !tried {
+        todo.apps = apps.unwrap_or_default();
+    }
+    let last = wear::battery().map_or_else(restart, battery);
+    Report { checks: vec![updates, app, devices(faulty, tried), security(), disk, last], todo }
+}
+
+/// Un PC qui a besoin de tout, pour les captures de test.
+#[cfg(feature = "demo")]
+fn false_report(tried: bool) -> Report {
+    std::thread::sleep(Duration::from_secs(1));
+    let l = vec!["Contrôleur Ethernet".to_string()];
+    let bad = |t, x: &str| Check::new(t, Level::Bad, x);
+    let apps = store::examples();
+    let checks = vec![
+        if tried { Check::new(mot("Mises à jour", "Updates"), Level::Bad, mot("Redémarre le PC pour finir la dernière.", "Restart the PC to finish the last one.")).open(see(), UPDATES, "") } else { bad(mot("Mises à jour", "Updates"), mot("2 mises à jour de Windows attendent.", "2 Windows updates are waiting.")) },
+        applis(Some(&apps), tried),
+        devices(Some(l.clone()), tried),
+        Check::new(mot("Sécurité", "Security"), Level::Good, mot("Antivirus et pare-feu actifs.", "Antivirus and firewall on.")),
+        bad(mot("Disque", "Drive"), &dire!("{} de fichiers temporaires à supprimer.", "{} of temporary files to delete.", gb(6 << 30))),
+        battery(54),
+    ];
+    Report { checks, todo: if tried { Todo::default() } else { Todo { updates: 2, devices: l, apps, temp: 6 << 30 } } }
+}
+
+// ───────────────────────── Mises à jour ─────────────────────────
+
+/// Le temps d'un travail avec les objets de Windows.
+struct Com(bool);
+
+impl Com {
+    fn start() -> Com {
+        Com(unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) } >= 0)
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Au-delà de ce nombre de jours, un redémarrage aide.
+const LONG: u64 = 7;
+
+/// Mises à jour qui comptent, puis pilotes. Les facultatives restent au choix, dans Windows.
+const SOFTWARE: &str = "IsInstalled=0 and IsHidden=0 and Type='Software' and BrowseOnly=0";
+const DRIVERS: &str = "IsInstalled=0 and IsHidden=0 and Type='Driver'";
+/// Famille des nouvelles versions de Windows. Elles prennent une heure et changent tout : le
+/// choix se fait dans la page de Windows.
+const UPGRADES: &str = "3689bdc8-b205-4af4-8d4a-a63924c5e9d5";
+
+/// Une mise à jour installée attend-elle un redémarrage ?
+fn reboot_wanted() -> bool {
+    Object::create("Microsoft.Update.SystemInfo").and_then(|o| o.get("RebootRequired")?.flag()) == Some(true)
+}
+
+fn updates() -> (Check, usize) {
+    let title = mot("Mises à jour", "Updates");
+    let _com = Com::start();
+    if reboot_wanted() {
+        return (Check::new(title, Level::Bad, mot("Redémarre le PC pour finir la dernière.", "Restart the PC to finish the last one.")).open(see(), UPDATES, ""), 0);
+    }
+    let Some(session) = Object::create("Microsoft.Update.Session") else { return (Check::silent(title).open(see(), UPDATES, ""), 0) };
+    let Some(l) = search(&session, false, SOFTWARE) else { return (Check::silent(title).open(see(), UPDATES, ""), 0) };
+    let n = l.iter().filter(|u| wanted(u)).count();
+    let days = win::uptime().as_secs() / 86_400;
+    let c = match n {
+        // Éteindre le PC ne suffit pas : Windows le met en veille profonde.
+        0 if days >= LONG => Check::new(title, Level::Hint, dire!("À jour, mais pas redémarré depuis {days} jours.", "Up to date, but not restarted for {days} days.")),
+        0 => Check::new(title, Level::Good, mot("Windows est à jour.", "Windows is up to date.")),
+        1 => Check::new(title, Level::Bad, mot("Une mise à jour de Windows attend.", "One Windows update is waiting.")),
+        n => Check::new(title, Level::Bad, dire!("{n} mises à jour de Windows attendent.", "{n} Windows updates are waiting.")),
+    };
+    (c, n)
+}
+
+/// Ce que Windows propose. Hors ligne : ce qu'il sait déjà, sans aller le redemander.
+fn search(session: &Object, online: bool, criteria: &str) -> Option<Vec<Object>> {
+    let searcher = session.object("CreateUpdateSearcher", METHOD, &[])?;
+    searcher.put("Online", Value::bool(online)).then_some(())?;
+    let list = searcher.object("Search", METHOD, &[Value::text(criteria)])?.object("Updates", GET, &[])?;
+    let n = list.get("Count")?.int()?;
+    (0..n).map(|i| list.object("Item", GET, &[Value::int32(i)])).collect()
+}
+
+fn name(update: &Object) -> String {
+    update.get("Title").and_then(|t| t.string()).unwrap_or_default()
+}
+
+/// Une mise à jour à installer sans rien demander de plus.
+fn wanted(u: &Object) -> bool {
+    // La base de l'antivirus change plusieurs fois par jour et s'installe seule.
+    let own = name(u).contains("KB2267602");
+    let upgrade = (|| {
+        let l = u.object("Categories", GET, &[])?;
+        let n = l.get("Count")?.int()?;
+        Some((0..n).any(|i| l.object("Item", GET, &[Value::int32(i)]).and_then(|c| c.get("CategoryID")?.string()).is_some_and(|id| id.eq_ignore_ascii_case(UPGRADES))))
+    })();
+    !own && upgrade == Some(false)
+}
+
+/// Un pilote pour un appareil en panne. Un pilote qui marche n'est jamais remplacé, et un
+/// micrologiciel jamais installé : une coupure au mauvais moment peut bloquer le PC.
+fn repairs(u: &Object) -> bool {
+    let class = u.get("DriverClass").and_then(|c| c.string()).unwrap_or_default();
+    let problem = u.get("DeviceProblemNumber").and_then(|p| p.int()).unwrap_or(0);
+    problem > 0 && serious(problem as u32) && !class.is_empty() && !class.eq_ignore_ascii_case("Firmware")
+}
+
+/// Ce qu'une réparation a donné.
+#[derive(Clone, Debug, Default)]
+pub struct Done {
+    pub installed: usize,
+    pub failed: Vec<String>,
+    pub freed: u64,
+    pub reboot: bool,
+    pub apps: usize,
+    pub apps_failed: Vec<String>,
+    /// Windows n'a pas pu créer de point de restauration.
+    pub no_way_back: bool,
+    /// Windows n'a pas répondu à la recherche.
+    pub offline: bool,
+}
+
+impl Done {
+    /// Le résultat, en une ou deux phrases.
+    pub fn say(&self) -> String {
+        let mut l: Vec<String> = vec![];
+        if self.offline {
+            l.push(mot("Windows n'a pas pu chercher : vérifie Internet, puis réessaie.", "Windows could not search: check your Internet connection, then try again.").into());
+        }
+        match self.installed {
+            0 => {}
+            1 => l.push(mot("Une mise à jour installée.", "One update installed.").into()),
+            n => l.push(dire!("{n} mises à jour installées.", "{n} updates installed.")),
+        }
+        if !self.failed.is_empty() {
+            l.push(dire!("{} à faire dans la page de Windows.", "{} to do on the Windows page.", self.failed.len()));
+        }
+        match self.apps {
+            0 => {}
+            1 => l.push(mot("Une appli mise à jour.", "One app updated.").into()),
+            n => l.push(dire!("{n} applis mises à jour.", "{n} apps updated.")),
+        }
+        if !self.apps_failed.is_empty() {
+            l.push(dire!("À mettre à jour depuis l'appli elle-même : {}.", "To update from the app itself: {}.", self.apps_failed.join(", ")));
+        }
+        if self.freed > 0 {
+            l.push(dire!("{} libérés sur le disque.", "{} freed on the drive.", gb(self.freed)));
+        }
+        if self.no_way_back && self.installed > 0 {
+            l.push(mot("Sans point de restauration : la protection de Windows est coupée.", "Without a restore point: Windows protection is off.").into());
+        }
+        if self.reboot {
+            l.push(mot("Redémarre le PC pour finir.", "Restart the PC to finish.").into());
+        }
+        if l.is_empty() {
+            l.push(mot("Windows n'a rien trouvé de plus à installer.", "Windows found nothing more to install.").into());
+        }
+        l.join(" ")
+    }
+}
+
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Une réparation est-elle en cours ? Ni boost, ni fermeture avant la fin.
+pub fn busy() -> bool {
+    BUSY.load(Ordering::Relaxed)
+}
+
+/// Fait tout ce que `todo` annonce. `say` reçoit l'étape en cours.
+pub fn repair(todo: &Todo, say: impl Fn(String)) -> Done {
+    BUSY.store(true, Ordering::Relaxed);
+    let d = work(todo, say);
+    BUSY.store(false, Ordering::Relaxed);
+    d
+}
+
+fn work(todo: &Todo, say: impl Fn(String)) -> Done {
+    let mut d = Done::default();
+    // Demandé dans ce fil : Windows l'oublie quand il se termine.
+    win::stay_awake(true);
+    #[cfg(feature = "demo")]
+    if std::env::var("PR_ETAT").is_ok() {
+        for i in 1..=3 {
+            say(dire!("Installation {i} sur 3 : 2026-12 Mise à jour cumulative pour Windows 11 (KB5072033)", "Installing {i} of 3: 2026-12 Cumulative Update for Windows 11 (KB5072033)"));
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        return Done { installed: 3, freed: todo.temp, reboot: true, ..d };
+    }
+    if todo.temp > 0 {
+        say(mot("Suppression des fichiers temporaires…", "Deleting temporary files…").into());
+        d.freed = temp_dir().map_or(0, |t| sweep(&t, SystemTime::now(), true));
+        log(&format!("état du PC : {} de fichiers temporaires supprimés", gb(d.freed)));
+    }
+    for (i, a) in todo.apps.iter().enumerate() {
+        say(dire!("Appli {} sur {} : {}", "App {} of {}: {}", i + 1, todo.apps.len(), a.name));
+        match store::upgrade(a) {
+            Outcome::Failed => d.apps_failed.push(a.name.clone()),
+            o => {
+                d.apps += 1;
+                d.reboot |= o == Outcome::Reboot;
+            }
+        }
+    }
+    if todo.updates == 0 && todo.devices.is_empty() {
+        return d;
+    }
+    let _com = Com::start();
+    say(mot("Recherche auprès de Microsoft…", "Asking Microsoft…").into());
+    let Some(session) = Object::create("Microsoft.Update.Session") else {
+        d.offline = true;
+        return d;
+    };
+    let mut list = vec![];
+    if todo.updates > 0 {
+        match search(&session, true, SOFTWARE) {
+            Some(l) => list.extend(l.into_iter().filter(wanted)),
+            None => d.offline = true,
+        }
+    }
+    if !todo.devices.is_empty() {
+        match search(&session, true, DRIVERS) {
+            Some(l) => list.extend(l.into_iter().filter(repairs)),
+            None => d.offline = true,
+        }
+    }
+    if list.is_empty() {
+        return d;
+    }
+    say(mot("Création d'un point de restauration…", "Creating a restore point…").into());
+    d.no_way_back = !restore_point();
+    log(&format!("état du PC : {} à installer, point de restauration {}", list.len(), if d.no_way_back { "refusé" } else { "créé" }));
+    let total = list.len();
+    for (i, u) in list.iter().enumerate() {
+        let n = name(u);
+        say(if total == 1 { dire!("Installation : {n}", "Installing: {n}") } else { dire!("Installation {} sur {total} : {n}", "Installing {} of {total}: {n}", i + 1) });
+        match install(&session, u) {
+            Some((true, reboot)) => {
+                d.installed += 1;
+                d.reboot |= reboot;
+                log(&format!("  installée : {n}"));
+            }
+            r => {
+                log(&format!("  non installée : {n} {}", if r.is_some() { "(échec)" } else { "(à faire dans Windows)" }));
+                d.failed.push(n);
+            }
+        }
+    }
+    d
+}
+
+/// Télécharge et installe une mise à jour, avec l'outil de Windows. Rend si elle est installée
+/// et si elle veut un redémarrage. Rien : elle demande quelque chose à l'utilisateur, à lui de
+/// répondre dans Windows.
+fn install(session: &Object, u: &Object) -> Option<(bool, bool)> {
+    let asks = u.object("InstallationBehavior", GET, &[]).and_then(|b| b.get("CanRequestUserInput")?.flag()).unwrap_or(false);
+    // Un contrat à accepter l'est par la personne, pas par l'appli.
+    if asks || u.get("EulaAccepted")?.flag() != Some(true) {
+        return None;
+    }
+    let list = Object::create("Microsoft.Update.UpdateColl")?;
+    list.call("Add", METHOD, &[u.value()])?;
+    // 2 : réussi. 3 : réussi, avec des avertissements.
+    let fine = |r: &Object| r.get("ResultCode").and_then(|c| c.int()).is_some_and(|c| c == 2 || c == 3);
+    if u.get("IsDownloaded")?.flag() != Some(true) {
+        let get = session.object("CreateUpdateDownloader", METHOD, &[])?;
+        get.put("Updates", list.value()).then_some(())?;
+        if !get.object("Download", METHOD, &[]).is_some_and(|r| fine(&r)) {
+            return Some((false, false));
+        }
+    }
+    let put = session.object("CreateUpdateInstaller", METHOD, &[])?;
+    put.put("Updates", list.value()).then_some(())?;
+    let r = put.object("Install", METHOD, &[]);
+    let reboot = r.as_ref().and_then(|r| r.get("RebootRequired")?.flag()) == Some(true);
+    Some((r.is_some_and(|r| fine(&r)), reboot))
+}
+
+/// Une fonction d'une bibliothèque de Windows, si ce Windows l'a.
+fn system(dll: &str, name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
+    unsafe {
+        let m = LoadLibraryExW(wide(dll).as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if m.is_null() { None } else { GetProcAddress(m, name.as_ptr() as *const u8) }
+    }
+}
+
+/// Demande à Windows un point de restauration. Refusé si la protection du système est coupée.
+fn restore_point() -> bool {
+    #[repr(C, packed)]
+    struct Info {
+        event: u32,
+        kind: u32,
+        number: i64,
+        text: [u16; 256],
+    }
+    #[repr(C, packed)]
+    struct Status {
+        code: u32,
+        number: i64,
+    }
+    const BEGIN: u32 = 100;
+    const END: u32 = 101;
+    const DRIVER: u32 = 10;
+    let Some(f) = system("srclient.dll", c"SRSetRestorePointW") else { return false };
+    let set: unsafe extern "system" fn(*const Info, *mut Status) -> i32 = unsafe { std::mem::transmute(f) };
+    // Un fil à part : si Windows ne répond pas, on continue sans lui.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _com = Com::start();
+        let mut i = Info { event: BEGIN, kind: DRIVER, number: 0, text: [0; 256] };
+        let mut text = [0u16; 256];
+        for (a, b) in text.iter_mut().zip("Plein Régime".encode_utf16()) {
+            *a = b;
+        }
+        i.text = text;
+        let mut st = Status { code: 0, number: 0 };
+        let ok = unsafe { set(&i, &mut st) } != 0;
+        if ok {
+            i.event = END;
+            i.number = st.number;
+            unsafe { set(&i, &mut st) };
+        }
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false)
+}
+
+// ───────────────────────── Sécurité ─────────────────────────
+
+fn security() -> Check {
+    let title = mot("Sécurité", "Security");
+    let health = |who: i32| {
+        let f = system("wscapi.dll", c"WscGetSecurityProviderHealth")?;
+        let ask: unsafe extern "system" fn(u32, *mut i32) -> i32 = unsafe { std::mem::transmute(f) };
+        let mut h = WSC_SECURITY_PROVIDER_HEALTH_NOTMONITORED;
+        // « Non surveillé » n'est pas une panne : Windows ne sait pas.
+        (unsafe { ask(who as u32, &mut h) } == 0 && h != WSC_SECURITY_PROVIDER_HEALTH_NOTMONITORED).then_some(h == WSC_SECURITY_PROVIDER_HEALTH_GOOD)
+    };
+    let open = "windowsdefender://";
+    let bad = |t| Check::new(title, Level::Bad, t).open(see(), open, "");
+    match (health(WSC_SECURITY_PROVIDER_ANTIVIRUS), health(WSC_SECURITY_PROVIDER_FIREWALL)) {
+        (Some(false), Some(false)) => bad(mot("Antivirus et pare-feu à vérifier.", "Check your antivirus and firewall.")),
+        (Some(false), _) => bad(mot("Antivirus coupé ou pas à jour.", "Antivirus off or out of date.")),
+        (_, Some(false)) => bad(mot("Pare-feu coupé.", "Firewall off.")),
+        (Some(true), Some(true)) => Check::new(title, Level::Good, mot("Antivirus et pare-feu actifs.", "Antivirus and firewall on.")),
+        _ => Check::silent(title).open(see(), open, ""),
+    }
+}
+
+// ───────────────────────── Pilotes ─────────────────────────
+
+/// Appareils branchés que Windows n'arrive pas à faire marcher.
+fn faulty() -> Option<Vec<String>> {
+    unsafe {
+        let set = SetupDiGetClassDevsW(null(), null(), null_mut(), DIGCF_ALLCLASSES | DIGCF_PRESENT);
+        if set == INVALID_HANDLE_VALUE as isize {
+            return None;
+        }
+        let mut out: Vec<String> = vec![];
+        let mut i = 0;
+        loop {
+            let mut d: SP_DEVINFO_DATA = zeroed();
+            d.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+            if SetupDiEnumDeviceInfo(set, i, &mut d) == 0 {
+                break;
+            }
+            i += 1;
+            let (mut status, mut problem) = (0, 0);
+            if CM_Get_DevNode_Status(&mut status, &mut problem, d.DevInst, 0) != CR_SUCCESS || status & DN_HAS_PROBLEM == 0 || !serious(problem) {
+                continue;
+            }
+            let read = |what| {
+                let mut b = [0u16; 256];
+                let ok = SetupDiGetDeviceRegistryPropertyW(set, &d, what, null_mut(), b.as_mut_ptr() as *mut u8, size_of_val(&b) as u32, null_mut()) != 0;
+                ok.then(|| String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())])).filter(|s| !s.trim().is_empty())
+            };
+            out.push(read(SPDRP_FRIENDLYNAME).or_else(|| read(SPDRP_DEVICEDESC)).unwrap_or_else(|| mot("Appareil inconnu", "Unknown device").into()));
+        }
+        SetupDiDestroyDeviceInfoList(set);
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+}
+
+/// Coupé par l'utilisateur, débranché, ou en attente d'un redémarrage : ce n'est pas une panne.
+fn serious(problem: u32) -> bool {
+    ![CM_PROB_DISABLED, CM_PROB_HARDWARE_DISABLED, CM_PROB_PHANTOM, CM_PROB_NEED_RESTART, CM_PROB_HELD_FOR_EJECT].contains(&problem)
+}
+
+fn devices(faulty: Option<Vec<String>>, tried: bool) -> Check {
+    let title = mot("Pilotes", "Drivers");
+    let Some(l) = faulty else { return Check::silent(title) };
+    let text = match &l[..] {
+        [] => return graphics(title),
+        [a] if tried => dire!("Rien trouvé pour « {a} » : va sur le site de sa marque.", "Nothing found for “{a}”: go to its maker's website."),
+        [a] => dire!("« {a} » ne marche pas.", "“{a}” does not work."),
+        [a, l @ ..] => dire!("« {a} » et {} de plus ne marchent pas.", "“{a}” and {} more do not work.", l.len()),
+    };
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let c = Check::new(title, Level::Bad, text);
+    if tried { c.open(see(), format!("{windows}\\System32\\mmc.exe"), "devmgmt.msc") } else { c }
+}
+
+/// Date du pilote de la carte graphique la plus puissante, et son fabricant. Seulement les
+/// cartes branchées : Windows garde aussi la trace des anciennes.
+fn graphics_driver() -> Option<(String, [u32; 3])> {
+    let k = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags("SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}", KEY_READ).ok()?;
+    let here = win::adapters();
+    let all = k.enum_keys().flatten().filter_map(|n| {
+        let c = k.open_subkey_with_flags(&n, KEY_READ).ok()?;
+        let (who, date): (String, String) = (c.get_value("ProviderName").ok()?, c.get_value("DriverDate").ok()?);
+        let desc: String = c.get_value("DriverDesc").ok()?;
+        here.contains(&desc).then_some(())?;
+        Some((who, date_of(&date)?))
+    });
+    // Un portable a deux cartes : celle qui fait tourner les jeux d'abord.
+    let rank = |w: &str| ["nvidia", "advanced micro", "amd", "intel"].iter().position(|m| w.to_lowercase().contains(m)).unwrap_or(9);
+    all.filter(|(w, _)| rank(w) < 9).min_by_key(|(w, _)| rank(w))
+}
+
+/// « 11-20-2026 » : mois, jour, année.
+fn date_of(s: &str) -> Option<[u32; 3]> {
+    let l: Vec<u32> = s.split(['-', '/']).filter_map(|x| x.trim().parse().ok()).collect();
+    let [m, d, y] = l[..] else { return None };
+    ((1..=12).contains(&m) && (1..=31).contains(&d) && y > 2000).then_some([y, m, d])
+}
+
+/// Tous les appareils marchent : reste l'âge du pilote de la carte graphique.
+fn graphics(title: &'static str) -> Check {
+    let fine = Check::new(title, Level::Good, mot("Tous les appareils marchent.", "All devices work."));
+    let Some((who, [y, m, _])) = graphics_driver() else { return fine };
+    let now = win::now();
+    if (now.y as u32 * 12 + now.mo as u32).saturating_sub(y * 12 + m) < 12 {
+        return fine;
+    }
+    let w = who.to_lowercase();
+    let site = if w.contains("nvidia") {
+        "https://www.nvidia.com/Download/index.aspx"
+    } else if w.contains("intel") {
+        "https://www.intel.com/support/graphics"
+    } else {
+        "https://www.amd.com/support"
+    };
+    // Une vieille carte n'a plus de nouveau pilote : un conseil, pas une alerte.
+    Check::new(title, Level::Hint, dire!("Carte graphique : pilote de {}.", "Graphics card: driver from {}.", month(m, y))).open(mot("Site officiel", "Official site"), site, "")
+}
+
+fn month(m: u32, y: u32) -> String {
+    let fr = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
+    let en = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    format!("{} {y}", if anglais() { en } else { fr }[(m as usize - 1).min(11)])
+}
+
+// ───────────────────────── Disque et redémarrage ─────────────────────────
+
+/// En dessous, les fichiers temporaires ne valent pas un nettoyage.
+const WORTH: u64 = 1 << 30;
+/// Un fichier temporaire plus récent peut encore servir.
+const OLD: Duration = Duration::from_secs(7 * 86_400);
+
+/// État du disque de Windows, et la place que rendraient les fichiers temporaires.
+fn disk() -> (Check, u64) {
+    let title = mot("Disque", "Drive");
+    let temp = temp_dir().map_or(0, |t| sweep(&t, SystemTime::now(), false));
+    let temp = if temp < WORTH { 0 } else { temp };
+    let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let Some((free, total)) = win::disk_free(&format!("{sys}\\")) else { return (Check::silent(title), temp) };
+    let drive = wear::worst_drive();
+    let c = if drive.is_some_and(|d| d.failing) {
+        Check::new(title, Level::Bad, mot("Un disque risque la panne : copie tes fichiers ailleurs.", "A drive may fail: copy your files somewhere else."))
+    } else if let Some(d) = drive.and_then(|d| d.life).filter(|l| *l <= 10) {
+        Check::new(title, Level::Hint, dire!("Un SSD arrive en fin de vie ({d} %) : pense à le remplacer.", "An SSD is near the end of its life ({d}%): plan to replace it."))
+    } else if temp > 0 {
+        Check::new(title, Level::Bad, dire!("{} de fichiers temporaires à supprimer.", "{} of temporary files to delete.", gb(temp)))
+    } else if free < 20 << 30 {
+        Check::new(title, Level::Bad, dire!("Plus que {} libres sur {}.", "Only {} free of {}.", gb(free), gb(total))).open(see(), "ms-settings:storagesense", "")
+    } else {
+        let life = drive.and_then(|d| d.life).map_or(String::new(), |l| dire!(", santé {l} %", ", health {l}%"));
+        Check::new(title, Level::Good, dire!("{} libres sur {}{life}.", "{} free of {}{life}.", gb(free), gb(total)))
+    };
+    (c, temp)
+}
+
+/// Dossier des fichiers temporaires du compte. Rien si Windows l'a rangé ailleurs que
+/// d'habitude : on ne supprime pas dans un dossier qu'on ne reconnaît pas.
+fn temp_dir() -> Option<PathBuf> {
+    let t = PathBuf::from(std::env::var("LOCALAPPDATA").ok()?).join("Temp");
+    let real = std::fs::canonicalize(&t).ok()?;
+    let mine = std::fs::canonicalize(std::env::var("TEMP").ok()?).ok()?;
+    // Le dossier de cette session, parfois un sous-dossier, est bien dans celui-là.
+    (mine.starts_with(&real) && real.file_name().is_some_and(|n| n.eq_ignore_ascii_case("temp"))).then_some(t)
+}
+
+/// Place prise par les fichiers temporaires vieux de plus d'une semaine, supprimés si `clear`.
+/// Ceux qui servent encore refusent de partir, et restent.
+fn sweep(dir: &Path, now: SystemTime, clear: bool) -> u64 {
+    let limit = Duration::from_secs(if clear { 120 } else { 3 });
+    let start = Instant::now();
+    let (mut todo, mut dirs, mut sum) = (vec![dir.to_path_buf()], vec![], 0);
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            if start.elapsed() > limit {
+                return sum;
+            }
+            // Sans suivre les liens : ils mènent à de vrais dossiers.
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_symlink() {
+                continue;
+            }
+            if m.is_dir() {
+                dirs.push(e.path());
+                todo.push(e.path());
+                continue;
+            }
+            let old = |t: std::io::Result<SystemTime>| t.is_ok_and(|t| now.duration_since(t).is_ok_and(|a| a > OLD));
+            if old(m.modified()) && old(m.created()) && (!clear || std::fs::remove_file(e.path()).is_ok()) {
+                sum += m.len();
+            }
+        }
+    }
+    if clear {
+        // Du plus profond au plus haut. Un dossier qui contient encore quelque chose refuse. Un
+        // dossier récent reste, même vide : un programme peut compter dessus.
+        for d in dirs.iter().rev() {
+            if d.metadata().and_then(|m| m.created()).is_ok_and(|t| now.duration_since(t).is_ok_and(|a| a > OLD)) {
+                let _ = std::fs::remove_dir(d);
+            }
+        }
+    }
+    sum
+}
+
+fn restart() -> Check {
+    let title = mot("Redémarrage", "Restart");
+    match win::uptime().as_secs() / 86_400 {
+        0 => Check::new(title, Level::Good, mot("Fait il y a moins d'un jour.", "Done less than a day ago.")),
+        1 => Check::new(title, Level::Good, mot("Fait hier.", "Done yesterday.")),
+        d @ 2..=6 => Check::new(title, Level::Good, dire!("Fait il y a {d} jours.", "Done {d} days ago.")),
+        d => Check::new(title, Level::Hint, dire!("Pas fait depuis {d} jours : quand tu peux.", "Not done for {d} days: when you can.")),
+    }
+}
+
+fn battery(left: u8) -> Check {
+    let title = mot("Batterie", "Battery");
+    if left < 60 {
+        Check::new(title, Level::Hint, dire!("Usée : {left} % de sa capacité d'origine.", "Worn: {left}% of its original capacity."))
+    } else {
+        Check::new(title, Level::Good, dire!("{left} % de sa capacité d'origine.", "{left}% of its original capacity."))
+    }
+}
+
+fn applis(l: Option<&[Upgrade]>, tried: bool) -> Check {
+    let title = mot("Applis", "Apps");
+    match l {
+        None => Check::silent(title),
+        Some([]) => Check::new(title, Level::Good, mot("Tes applis sont à jour.", "Your apps are up to date.")),
+        // Celles-là ont refusé : les reproposer tournerait en rond.
+        Some(l) if tried => Check::new(title, Level::Hint, dire!("{} à mettre à jour depuis l'appli elle-même.", "{} to update from the app itself.", l.len())),
+        Some([a]) => Check::new(title, Level::Bad, dire!("{} a une nouvelle version.", "{} has a new version.", a.name)),
+        Some(l) => Check::new(title, Level::Bad, dire!("{} applis ont une nouvelle version.", "{} apps have a new version.", l.len())),
+    }
+}
+
+// ───────────────────────── Objets de Windows, appelés par leur nom ─────────────────────────
+
+const METHOD: u16 = 1;
+const GET: u16 = 2;
+const PUT: u16 = 4;
+const IDISPATCH: GUID = GUID::from_u128(0x00020400_0000_0000_c000_000000000046);
+
+/// VARIANT de Windows, réduit aux quatre sortes utiles.
+#[repr(C)]
+struct Value {
+    kind: u16,
+    rest: [u16; 3],
+    data: u64,
+    more: u64,
+}
+
+impl Value {
+    const EMPTY: Value = Value { kind: 0, rest: [0; 3], data: 0, more: 0 };
+    fn int32(v: i32) -> Value {
+        Value { kind: 3, data: v as u32 as u64, ..Value::EMPTY }
+    }
+    fn bool(v: bool) -> Value {
+        Value { kind: 11, data: if v { 0xFFFF } else { 0 }, ..Value::EMPTY }
+    }
+    fn text(s: &str) -> Value {
+        Value { kind: 8, data: unsafe { SysAllocString(wide(s).as_ptr()) } as u64, ..Value::EMPTY }
+    }
+    fn flag(&self) -> Option<bool> {
+        (self.kind == 11).then_some(self.data as u16 != 0)
+    }
+    fn int(&self) -> Option<i32> {
+        (self.kind == 3).then_some(self.data as u32 as i32)
+    }
+    fn string(&self) -> Option<String> {
+        (self.kind == 8 && self.data != 0).then(|| unsafe {
+            let p = self.data as *const u16;
+            String::from_utf16_lossy(std::slice::from_raw_parts(p, SysStringLen(p) as usize))
+        })
+    }
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        match self.kind {
+            8 => unsafe { SysFreeString(self.data as *const u16) },
+            9 | 13 if self.data != 0 => drop(Object(self.data as *mut c_void)),
+            _ => {}
+        }
+    }
+}
+
+#[repr(C)]
+struct Args {
+    values: *const Value,
+    named: *const i32,
+    count: u32,
+    named_count: u32,
+}
+
+#[repr(C)]
+struct Table {
+    query: usize,
+    add: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    type_count: usize,
+    type_info: usize,
+    ids: unsafe extern "system" fn(*mut c_void, *const GUID, *const *const u16, u32, u32, *mut i32) -> i32,
+    invoke: unsafe extern "system" fn(*mut c_void, i32, *const GUID, u32, u16, *const Args, *mut Value, *mut c_void, *mut u32) -> i32,
+}
+
+struct Object(*mut c_void);
+
+impl Object {
+    fn create(name: &str) -> Option<Object> {
+        unsafe {
+            let (mut id, mut o) = (zeroed::<GUID>(), null_mut());
+            (CLSIDFromProgID(wide(name).as_ptr(), &mut id) >= 0 && CoCreateInstance(&id, null_mut(), CLSCTX_ALL, &IDISPATCH, &mut o) >= 0 && !o.is_null()).then_some(Object(o))
+        }
+    }
+
+    fn table(&self) -> &Table {
+        unsafe { &**(self.0 as *const *const Table) }
+    }
+
+    fn invoke(&self, name: &str, how: u16, args: &[Value]) -> Option<Value> {
+        let none: GUID = unsafe { zeroed() };
+        let n = wide(name);
+        let mut id = 0;
+        if unsafe { (self.table().ids)(self.0, &none, &n.as_ptr(), 1, 0, &mut id) } < 0 {
+            return None;
+        }
+        // Une affectation nomme sa valeur ainsi.
+        let assign = -3;
+        let named = (how == PUT) as u32;
+        let a = Args { values: args.as_ptr(), named: if named > 0 { &assign } else { null() }, count: args.len() as u32, named_count: named };
+        let mut out = Value::EMPTY;
+        let r = unsafe { (self.table().invoke)(self.0, id, &none, 0, how, &a, &mut out, null_mut(), null_mut()) };
+        (r >= 0).then_some(out)
+    }
+
+    fn call(&self, name: &str, how: u16, args: &[Value]) -> Option<Value> {
+        self.invoke(name, how, args)
+    }
+
+    fn get(&self, name: &str) -> Option<Value> {
+        self.invoke(name, GET, &[])
+    }
+
+    /// Le même objet, à donner à un autre : il en garde sa propre part.
+    fn value(&self) -> Value {
+        unsafe { (self.table().add)(self.0) };
+        Value { kind: 9, data: self.0 as u64, ..Value::EMPTY }
+    }
+
+    fn put(&self, name: &str, v: Value) -> bool {
+        self.invoke(name, PUT, &[v]).is_some()
+    }
+
+    fn object(&self, name: &str, how: u16, args: &[Value]) -> Option<Object> {
+        let v = self.invoke(name, how, args)?;
+        if v.kind != 9 || v.data == 0 {
+            return None;
+        }
+        let o = Object(v.data as *mut c_void);
+        // L'objet change de main : la valeur ne doit pas le rendre une deuxième fois.
+        std::mem::forget(v);
+        Some(o)
+    }
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        unsafe { (self.table().release)(self.0) };
+    }
+}
+
+/// Le ménage ne prend que les vieux fichiers, et laisse les dossiers où mènent des liens.
+pub fn sweep_check() -> bool {
+    let d = std::env::temp_dir().join("plein-regime-essai");
+    let _ = std::fs::remove_dir_all(&d);
+    let ok = (|| {
+        std::fs::create_dir_all(d.join("a\\b")).ok()?;
+        std::fs::write(d.join("a\\b\\vieux.tmp"), [0u8; 1000]).ok()?;
+        let now = SystemTime::now();
+        let later = now + OLD + Duration::from_secs(60);
+        // Aujourd'hui, rien n'est assez vieux. Dans une semaine, tout l'est.
+        let young = sweep(&d, now, true) == 0 && d.join("a\\b\\vieux.tmp").exists();
+        let seen = sweep(&d, later, false) == 1000 && d.join("a\\b\\vieux.tmp").exists();
+        let gone = sweep(&d, later, true) == 1000 && !d.join("a").exists() && d.exists();
+        Some(young && seen && gone)
+    })();
+    let _ = std::fs::remove_dir_all(&d);
+    ok == Some(true)
+}
+
+pub fn self_check() -> bool {
+    size_of::<Value>() == 24
+        && date_of("11-20-2026") == Some([2026, 11, 20])
+        && date_of("6-21-2006").is_some()
+        && date_of("20-11-2026").is_none()
+        && date_of("").is_none()
+        && wear::self_check()
+        && store::self_check()
+        && serious(28)
+        && serious(43)
+        && !serious(CM_PROB_DISABLED)
+        && !serious(CM_PROB_PHANTOM)
+}
+
+/// Appelle par leur nom des objets que Windows a toujours : texte, objet, nombre et retour.
+pub fn call_check() -> bool {
+    let com = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
+    let ok = (|| {
+        let f = Object::create("Scripting.FileSystemObject")?;
+        let base = f.call("GetBaseName", METHOD, &[Value::text("C:\\a\\rapport.txt")])?.string()?;
+        let d = Object::create("Scripting.Dictionary")?;
+        d.call("Add", METHOD, &[Value::text("deux"), Value::text("un")])?;
+        d.put("CompareMode", Value::int32(0));
+        let n = d.get("Count")?.int()?;
+        let folder = f.object("GetFolder", METHOD, &[Value::text("C:\\")])?.call("Path", GET, &[])?.string()?;
+        // Les arguments se rangent du dernier au premier : « un » est la clé.
+        let two = d.call("Item", GET, &[Value::text("un")])?.string()?;
+        Some(base == "rapport" && n == 1 && folder.starts_with("C:") && two == "deux")
+    })();
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    ok == Some(true)
+}
+
+/// Tout ce que l'appli lit pour l'état du PC, en détail. Pour l'essai sur un vrai Windows.
+pub fn trial() -> Vec<String> {
+    let mut l = vec![format!("disque {:?}, batterie {:?}, pires {:?}", wear::worst_drive(), wear::battery(), wear::self_check())];
+    let t = Instant::now();
+    let r = look(false);
+    l.push(format!("vu en {:.1} s, à faire : {:?}", t.elapsed().as_secs_f32(), r.todo));
+    l.extend(r.checks.iter().map(|c| format!("{} [{:?}] {}", c.title, c.level, c.text)));
+    l.push(format!("pilote graphique {:?}, cartes {:?}", graphics_driver(), win::adapters()));
+    let _com = Com::start();
+    l.push(format!("redémarrage attendu : {}", reboot_wanted()));
+    let Some(session) = Object::create("Microsoft.Update.Session") else {
+        l.push("pas de session de mise à jour".into());
+        return l;
+    };
+    for (online, what) in [(false, SOFTWARE), (true, SOFTWARE), (true, DRIVERS)] {
+        let t = Instant::now();
+        match search(&session, online, what) {
+            None => l.push(format!("recherche en ligne={online} refusée, {:.1} s", t.elapsed().as_secs_f32())),
+            Some(u) => {
+                l.push(format!("recherche en ligne={online} : {} trouvées, {:.1} s", u.len(), t.elapsed().as_secs_f32()));
+                for u in &u {
+                    let eula = u.get("EulaAccepted").and_then(|v| v.flag());
+                    let asks = u.object("InstallationBehavior", GET, &[]).and_then(|b| b.get("CanRequestUserInput")?.flag());
+                    let class = u.get("DriverClass").and_then(|c| c.string());
+                    let problem = u.get("DeviceProblemNumber").and_then(|p| p.int());
+                    l.push(format!("  {} | voulue {} | contrat {eula:?} | question {asks:?} | classe {class:?} problème {problem:?} réparerait {}", name(u), wanted(u), repairs(u)));
+                }
+            }
+        }
+    }
+    l
+}
+
+/// Installe pour de vrai la plus petite mise à jour proposée : la base de l'antivirus, sinon la
+/// première. Seulement pour l'essai sur une machine jetable.
+pub fn trial_install() -> String {
+    let _com = Com::start();
+    let Some(session) = Object::create("Microsoft.Update.Session") else { return "pas de session".into() };
+    let Some(l) = search(&session, true, SOFTWARE) else { return "recherche refusée".into() };
+    let small = |u: &&Object| name(u).contains("KB2267602") || name(u).contains("KB890830");
+    let Some(u) = l.iter().find(small).or(l.first()) else { return "rien à installer".into() };
+    format!("{} : {:?}", name(u), install(&session, u))
+}

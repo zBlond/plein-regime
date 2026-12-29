@@ -1,8 +1,8 @@
 //! Image large de chaque jeu, pour la grande carte de l'accueil.
 //!
-//! Celle du PC d'abord : Steam et certains jeux en livrent une. Sinon, on prend une
-//! fois pour toutes l'image officielle, celle de la page du jeu dans le Microsoft
-//! Store ou sur Steam, et on la garde. Un jeu ajouté à la main est cherché sur Steam par
+//! Celle du PC d'abord : Steam et certains jeux en livrent une, relue à chaque ouverture.
+//! Sinon, on prend l'image officielle, celle de la page du jeu dans le Microsoft Store ou
+//! sur Steam, on la garde, et on la redemande une fois par mois. Un jeu ajouté à la main est cherché sur Steam par
 //! son nom. L'appli n'utilise Internet que pour ça et pour ses mises à jour.
 
 use std::path::PathBuf;
@@ -35,13 +35,13 @@ fn file(g: &Game) -> PathBuf {
     data_dir().join("images").join(format!("{name}{tail}.jpg"))
 }
 
-/// Durée pendant laquelle on ne redemande pas une image que Steam n'a pas.
+/// Durée pendant laquelle on ne redemande pas une image, trouvée ou non : les jeux changent
+/// la leur au fil des mises à jour, mais pas toutes les semaines.
 const PATIENCE: Duration = Duration::from_secs(30 * 24 * 3600);
 
-/// Steam n'avait rien il y a peu.
-fn known_missing(g: &Game) -> bool {
-    let age = std::fs::metadata(file(g).with_extension("rien")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-    age.is_some_and(|a| a < PATIENCE)
+/// Une réponse, bonne ou mauvaise, est arrivée il y a peu.
+fn recent(f: &std::path::Path) -> bool {
+    std::fs::metadata(f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a < PATIENCE)
 }
 
 /// Image déjà téléchargée. Vide s'il n'y en a pas.
@@ -50,9 +50,16 @@ pub fn kept(g: &Game) -> String {
     if f.is_file() { f.to_string_lossy().into_owned() } else { String::new() }
 }
 
-/// Télécharge l'image officielle du jeu. Vrai si une nouvelle image est prête.
+/// Il est temps de demander l'image de ce jeu.
+pub fn due(g: &Game) -> bool {
+    let f = file(g);
+    !recent(&f) && !recent(&f.with_extension("rien"))
+}
+
+/// Télécharge l'image officielle du jeu. Vrai si une nouvelle image est prête. Sans réponse,
+/// l'ancienne reste en place.
 pub fn fetch(g: &Game) -> bool {
-    if !kept(g).is_empty() || known_missing(g) {
+    if !due(g) {
         return false;
     }
     let f = file(g);

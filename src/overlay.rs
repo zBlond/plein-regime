@@ -68,11 +68,11 @@ impl Measure {
 
     pub fn name(self) -> &'static str {
         match self {
-            Measure::Fps => mot("Images/s", "FPS"),
+            Measure::Fps => mot("Images/s (FPS)", "Frame rate (FPS)"),
             Measure::Heat => mot("Température", "Temperature"),
-            Measure::Memory => mot("Mémoire", "Memory"),
-            Measure::Cpu => mot("Processeur", "Processor"),
-            Measure::Gpu => mot("Carte graphique", "Graphics card"),
+            Measure::Memory => mot("Mémoire (RAM)", "Memory (RAM)"),
+            Measure::Cpu => mot("Processeur (CPU)", "Processor (CPU)"),
+            Measure::Gpu => mot("Carte graphique (GPU)", "Graphics card (GPU)"),
         }
     }
 }
@@ -370,13 +370,14 @@ pub fn picture(r: &Reading, k: f32, free: bool) -> Option<(Vec<u8>, i32, i32)> {
     const SOFT: [f32; 3] = [196.0, 199.0, 206.0];
     const ALERT: [f32; 3] = [255.0, 138.0, 122.0];
     let (big, small) = (Pen::new(ONEST_700, 17.0 * k)?, Pen::new(ONEST_500, 13.0 * k)?);
+    // Des abréviations, pour couvrir le moins possible le jeu. Les réglages les expliquent.
     let part = |s: &Shown| {
         let (unit, word) = match s.what {
-            Measure::Fps => ("", mot("images/s", "fps")),
+            Measure::Fps => ("", "FPS"),
             Measure::Heat => (" °C", ""),
-            Measure::Memory => (" %", mot("mémoire", "memory")),
-            Measure::Cpu => (" %", mot("processeur", "processor")),
-            Measure::Gpu => (" %", mot("graphique", "graphics")),
+            Measure::Memory => (" %", "RAM"),
+            Measure::Cpu => (" %", "CPU"),
+            Measure::Gpu => (" %", "GPU"),
         };
         (format!("{}{unit}", s.value), word, if s.alert { ALERT } else { WHITE })
     };
