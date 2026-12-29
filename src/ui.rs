@@ -1156,7 +1156,7 @@ impl Fenetre {
         };
         // Au repos, rien à signaler : le nom du jeu suffit.
         let etat = match phase {
-            Phase::Idle if g.id.is_empty() && !self.charge => Some(("", mot("Ajoute celui que tu veux booster", "Add the one you want to boost"))),
+            Phase::Idle if g.id.is_empty() && !self.charge => None,
             Phase::Idle if g.id.is_empty() => Some(("", mot("Recherche de tes jeux…", "Looking for your games…"))),
             Phase::Idle if suivie => Some(("", mot("Partie sans boost", "Session without boost"))),
             Phase::Idle => None,
@@ -1191,6 +1191,7 @@ impl Fenetre {
                     let f = p.fps.map_or(String::new(), |f| dire!(", {:.0} images/s", ", {:.0} fps", f.avg));
                     dire!("Dernière partie : {}{f}", "Last session: {}{f}", history::duration(p.secs))
                 }
+                None if g.id.is_empty() && !self.charge => mot("Ajoute celui que tu veux booster.", "Add the one you want to boost.").into(),
                 None => String::new(),
             },
         };
@@ -1733,7 +1734,8 @@ impl Fenetre {
     }
 
     fn reglages_jeu(&mut self, ui: &mut Ui, g: &Game) {
-        entete(ui, &dire!("Boost pour {}", "Boost for {}", g.name), |d| self.choix_preset(d, TITRE_H));
+        let titre = if g.id.is_empty() { "Boost".into() } else { dire!("Boost pour {}", "Boost for {}", g.name) };
+        entete(ui, &titre, |d| self.choix_preset(d, TITRE_H));
         ui.add_space(6.0);
         let detail = self.au_detail();
         let mut p = self.profil();

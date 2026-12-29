@@ -51,12 +51,11 @@ jobs:
           cat > dire.sh <<'F'
           # Le résultat dans une note, lisible sans ouvrir le journal.
           t=$1; shift
-          r=$(timeout 1500 "$@" 2>&1 | tr -d '\r' | cut -c1-3000 | head -c 30000); c=$?
+          r=$(timeout ${T:-900} "$@" 2>&1 | tr -d '\r' | cut -c1-3000 | head -c 30000); c=$?
           echo "$r"
           echo "::notice title=$t::$(echo "$r" | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0}')"
           F
       - run: bash dire.sh calculs ./essai.exe calculs
-      - run: bash dire.sh etat ./essai.exe etat
       - name: Pilote d'essai, signé pour cette machine seulement
         shell: pwsh
         run: |
@@ -102,5 +101,16 @@ jobs:
             & "$bin\signtool.exe" sign /fd sha256 /sm /s My /n 'Essai Plein Regime' essai.cat
             Pop-Location
           }
+          $r = (Get-ChildItem v1, v2 | Select-Object Name, Length | Out-String) + (& "$bin\signtool.exe" verify /v /pa v1\essai.cat 2>&1 | Out-String) + (Get-Content v1\essai.inf -Raw)
+          echo "::notice title=paquet::$($r.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A'))"
           exit 0
-      - run: bash dire.sh pilote ./essai.exe pilote "$(cygpath -w "$PWD")"
+      - name: Fenetres ouvertes pendant la pose
+        shell: pwsh
+        run: |
+          $p = Start-Process pnputil -ArgumentList '/add-driver v1\essai.inf' -PassThru -RedirectStandardOutput pose.txt
+          if (-not $p.WaitForExit(40000)) { $x = 'bloquee' ; Stop-Process $p -Force } else { $x = "finie $($p.ExitCode)" }
+          $w = (Get-Process | Where-Object MainWindowTitle | ForEach-Object { "$($_.Name): $($_.MainWindowTitle)" }) -join ' ; '
+          $r = "$x`n$(Get-Content pose.txt -Raw)`nfenetres : $w`n" + (Get-Content C:\Windows\INF\setupapi.dev.log -Tail 40 | Out-String)
+          echo "::notice title=pose::$($r.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A'))"
+          exit 0
+      - run: T=300 bash dire.sh pilote ./essai.exe pilote "$(cygpath -w "$PWD")"
