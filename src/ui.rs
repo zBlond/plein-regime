@@ -59,7 +59,7 @@ enum Modale {
     Memoire(Vec<Poste>),
     /// Le jeu ne tiendra pas en mémoire : quoi fermer avant de le lancer.
     Place(Box<Place>),
-    /// Déroulé d'une partie, depuis son bilan ou l'historique.
+    /// Une partie, depuis l'historique.
     Partie(Box<Play>),
     /// Le jeu choisi, avec et sans boost, mesure par mesure.
     Comparer,
@@ -67,6 +67,14 @@ enum Modale {
     Reparer(health::Todo, Vec<bool>),
     /// Remettre les anciens pilotes de ces appareils.
     Pilotes(Vec<String>),
+}
+
+/// Ce que montre la fenêtre d'une partie.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Vue {
+    Chiffres,
+    Courbes,
+    Parts,
 }
 
 /// État du PC : ce qui a été vu, et l'étape en cours s'il y en a une.
@@ -237,6 +245,8 @@ pub struct Fenetre {
     devant: bool,
     /// Ce que Windows fait tourner, lu à l'ouverture de sa page.
     menage: Option<tidy::State>,
+    /// Onglet ouvert dans la fenêtre d'une partie.
+    vue: Vue,
     /// Petit avis en haut à droite, et quand il est apparu.
     avis: Option<(Instant, &'static str)>,
     sante: Arc<Mutex<Sante>>,
@@ -394,6 +404,7 @@ impl Fenetre {
             recherche: Default::default(),
             devant: false,
             menage: None,
+            vue: Vue::Chiffres,
             avis: None,
             sante: Arc::default(),
             guette: None,
@@ -514,6 +525,7 @@ impl Fenetre {
     }
 
     fn ouvrir(&mut self, ctx: &Context, m: Modale) {
+        self.vue = Vue::Chiffres;
         self.modale = Some(m);
         self.modale_a = ctx.input(|i| i.time);
     }
@@ -1060,7 +1072,7 @@ impl Fenetre {
         let (droite, y2, y3) = (w - a - GAP, h1 + GAP, h1 + h2 + 2.0 * GAP);
         self.heros(ui, place(0.0, 0.0, a, h1), g, phase);
         self.bloc(ui, place(a + GAP, 0.0, droite, h1), |s, ui| s.images(ui, g, phase));
-        self.bloc(ui, place(0.0, y2, a, h2), |s, ui| s.camemberts(ui));
+        self.bloc(ui, place(0.0, y2, a, h2), |s, ui| s.direct(ui));
         self.bloc(ui, place(a + GAP, y2, droite, h2), |s, ui| s.graphique(ui));
         let r = place(0.0, y3, w, h3);
         if libre {
@@ -1239,54 +1251,62 @@ impl Fenetre {
         }
     }
 
-    /// La mémoire, le processeur et la carte graphique en ce moment. Ceux d'une partie sont
-    /// dans son bilan.
-    fn camemberts(&mut self, ui: &mut Ui) {
-        titre_carte(ui, mot("Qui utilise ton PC", "What uses your PC"));
-        let parts: [Option<Parts>; 3] = {
+    /// Une mesure en direct, au choix, et qui s'en sert : le jeu, les applis ou le reste.
+    fn direct(&mut self, ui: &mut Ui) {
+        const COLONNE: f32 = 150.0;
+        let ctx = ui.ctx().clone();
+        let vue = self.cfg.watched.min(3);
+        let choix = ["RAM", "CPU", "GPU", mot("Disque", "Drive")].map(|n| ("", n.to_string()));
+        if let Some(i) = entete(ui, mot("En direct", "Live"), |d| segments(d, "direct", &choix, vue, TITRE_H)) {
+            self.cfg.watched = i;
+            self.cfg.save();
+        }
+        let vue = self.cfg.watched.min(3);
+        let (pret, points, parts, mem, disque) = {
             let l = self.moteur.live.lock().unwrap();
-            if l.ready { [Some(l.sample.parts_mem), Some(l.sample.parts_cpu), l.sample.parts_gpu] } else { [None; 3] }
+            let points: Vec<(f32, [f32; 3])> = l.flow.iter().filter_map(|(t, v)| v[vue].map(|q| (t.elapsed().as_secs_f32(), [q.game, q.apps, q.other]))).collect();
+            (l.ready, points, l.flow.back().and_then(|f| f.1[vue]), l.sample.mem.clone(), l.sample.disk)
         };
         ui.add_space(6.0);
-        let cols = part_colors(charte(ui.ctx()).accent);
         let zone = ui.available_rect_before_wrap();
-        let mut detail = false;
-        // Les couleurs s'expliquent à droite, en colonne : les cercles gardent leur hauteur.
-        const LEGENDE: f32 = 112.0;
-        let l = (zone.width() - LEGENDE) / 3.0;
-        let taille = (zone.height() - 50.0).min(156.0).min(l - 14.0);
-        for (i, nom) in [mot("Mémoire", "Memory"), mot("Processeur", "Processor"), mot("Carte graphique", "Graphics card")].iter().enumerate() {
-            let r = Rect::from_min_size(zone.min + vec2(l * i as f32, 0.0), vec2(l, zone.height()));
-            let mut c = ui.new_child(UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center)));
-            c.spacing_mut().item_spacing.y = 8.0;
-            let p = parts[i].unwrap_or_default();
-            let s = [
-                Slice { name: mot("Jeu", "Game"), value: p.game, color: cols[0] },
-                Slice { name: mot("Applis", "Apps"), value: p.apps, color: cols[1] },
-                Slice { name: mot("Windows et le reste", "Windows and the rest"), value: p.other, color: cols[2] },
-            ];
-            let n = if parts[i].is_some() { format!("{:.0} %", compteur(&c, ("total", i), p.total()) * 100.0) } else { "–".into() };
-            let r = donut(&mut c, nom, taille, &s, &n, "", i == 0);
-            if i == 0 {
-                detail |= r.clicked();
+        let mut c = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(zone.min, vec2(COLONNE, zone.height()))).layout(Layout::top_down(Align::Min)));
+        c.spacing_mut().item_spacing.y = 4.0;
+        let n = parts.map_or("–".into(), |q| format!("{:.0} %", compteur(&c, ("direct", vue), q.total()) * 100.0));
+        c.label(RichText::new(n).font(gras(GRAND)).color(BLANC));
+        let Some(q) = parts else {
+            texte(&mut c, if pret { mot("Windows ne donne pas cette mesure.", "Windows does not give this reading.") } else { mot("Mesure en cours…", "Measuring…") }, corps(PETIT), discret());
+            return;
+        };
+        let dit = match vue {
+            0 => dire!("{} sur {}", "{} of {}", gb(mem.total.saturating_sub(mem.free)), gb(mem.total)),
+            1 => mot("du processeur", "of the processor").into(),
+            2 => mot("de la carte graphique", "of the graphics card").into(),
+            _ => {
+                let v = disque.map_or(0.0, |d| d.speed) / 1e6;
+                if langue::anglais() || v >= 10.0 { dire!("occupé, {v:.0} Mo/s", "busy, {v:.0} MB/s") } else { format!("occupé, {v:.1} Mo/s").replace('.', ",") }
             }
-            c.label(RichText::new(*nom).font(moyen(TEXTE)).color(BLANC));
-            c.spacing_mut().item_spacing.y = 2.0;
-            // La part du jeu est écrite, jamais portée par la couleur seule.
-            if p.game > 0.004 {
-                c.label(RichText::new(dire!("{:.0} % pour le jeu", "{:.0} % for the game", p.game * 100.0)).font(corps(PETIT)).color(discret()));
+        };
+        texte(&mut c, &dit, corps(PETIT), discret());
+        let cols = part_colors(charte(&ctx).accent);
+        if vue < 3 {
+            c.add_space(8.0);
+            let part = |n: &str, v: f32| format!("{n} {:.0} %", v * 100.0);
+            legende(&mut c, &[(part(mot("Jeu", "Game"), q.game), cols[0]), (part(mot("Applis", "Apps"), q.apps), cols[1]), (part(mot("Reste", "Rest"), q.other), cols[2])]);
+        }
+        if vue == 0 {
+            c.add_space(6.0);
+            if bulle(bouton(&mut c, "", mot("Détails", "Details"), Genre::Verre, 30.0, true), mot("Ce qui remplit ta mémoire en ce moment", "What fills your memory right now")).clicked() {
+                let l = postes(&self.moteur.live.lock().unwrap().sample.mem, &self.cfg, &self.jeux);
+                self.ouvrir(&ctx, Modale::Memoire(l));
             }
         }
-        let d = Rect::from_min_max(pos2(zone.right() - LEGENDE + 18.0, zone.top() + 14.0), zone.max);
-        let mut b = ui.new_child(UiBuilder::new().max_rect(d).layout(Layout::top_down(Align::Min)));
-        b.spacing_mut().item_spacing.y = 9.0;
-        legende(&mut b, &[(mot("Jeu", "Game"), cols[0]), (mot("Applis", "Apps"), cols[1]), (mot("Reste", "Rest"), cols[2])]);
-        b.add_space(8.0);
-        detail |= bulle(bouton(&mut b, "", mot("Détails", "Details"), Genre::Verre, 30.0, true), mot("Ce qui remplit ta mémoire en ce moment", "What fills your memory right now")).clicked();
-        if detail {
-            let l = postes(&self.moteur.live.lock().unwrap().sample.mem, &self.cfg, &self.jeux);
-            self.ouvrir(&ui.ctx().clone(), Modale::Memoire(l));
-        }
+        // Du disque, Windows ne dit pas à qui : une seule courbe, sans la couleur du jeu.
+        let teintes = if vue == 3 { [cols[1]; 3] } else { [cols[0], cols[1], cols[2]] };
+        let graphe = Rect::from_min_max(pos2(zone.left() + COLONNE + 12.0, zone.top()), zone.max);
+        direct(ui, graphe, &points, SPAN.as_secs_f32(), teintes, |q| {
+            let p = |v: f32| format!("{:.0} %", v * 100.0);
+            if vue == 3 { p(q[2]) } else { dire!("Jeu {}, applis {}, reste {}", "Game {}, apps {}, rest {}", p(q[0]), p(q[1]), p(q[2])) }
+        });
     }
 
     fn images(&mut self, ui: &mut Ui, g: &Game, phase: Phase) {
@@ -2163,7 +2183,7 @@ impl Fenetre {
         let zone = ui.available_rect_before_wrap();
         let mut g = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(zone.min + vec2(0.0, 6.0), vec2(172.0, 172.0))));
         let s: Vec<Slice> = l.iter().map(|x| Slice { name: mot("Part", "Share"), value: part(x.1), color: x.2 }).collect();
-        donut(&mut g, "jeux", 168.0, &s, &history::duration(total), mot("au total", "in total"), false);
+        donut(&mut g, "jeux", 168.0, &s, &history::duration(total), mot("au total", "in total"));
         let mut d = ui.new_child(
             UiBuilder::new().max_rect(Rect::from_min_max(zone.min + vec2(196.0, 14.0), zone.max)).layout(Layout::top_down(Align::Min)),
         );
@@ -2217,18 +2237,15 @@ impl Fenetre {
                 menu_ici = ligne.interact_pointer_pos().map(|p| (Vise::Partie(rang), p));
             }
             // La ligne visée s'éclaire : on voit quelle partie va partir.
-            let detaillee = p.trace.as_ref().is_some_and(Trace::sound);
-            if visee == Some(rang) || visee.is_none() && (libre || detaillee) && ligne.hovered() {
+            if visee == Some(rang) || visee.is_none() && ligne.hovered() {
                 ui.painter().rect_filled(r.expand2(vec2(8.0, -1.0)), CornerRadius::same(10), blanc(if visee.is_some() { 26 } else { 12 }));
             }
-            // Toute la ligne se clique : la flèche dit qu'il y a un déroulé derrière.
-            if detaillee {
-                let k = if ligne.hovered() { BLANC } else { discret() };
-                icone(ui.painter(), r.right() - 18.0, r.center().y, ico::CHEVRON_RIGHT, 18.0, k);
-                if ligne.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    sound::play(sound::Sound::Click);
-                    ouvrir = Some(p.clone());
-                }
+            // Toute la ligne se clique : la flèche le dit.
+            let k = if ligne.hovered() { BLANC } else { discret() };
+            icone(ui.painter(), r.right() - 18.0, r.center().y, ico::CHEVRON_RIGHT, 18.0, k);
+            if ligne.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                sound::play(sound::Sound::Click);
+                ouvrir = Some(p.clone());
             }
             let q = ui.painter();
             q.hline(r.x_range(), r.top(), Stroke::new(1.0_f32, blanc(20)));
@@ -2674,17 +2691,13 @@ impl Fenetre {
             images = trouve.map(|f| upscale::advice(g, &carte_g, &f, derniere));
         }
         let taille = match &m {
-            Modale::Bilan(b) => {
-                let frein = b.play.limit.as_ref().map_or(0.0, |l| haut_frein(ctx, l, 568.0) + 12.0);
-                vec2(620.0, frein + if b.play.parts[0].is_some() { 444.0 } else { 262.0 })
-            }
             Modale::Frein(l) => vec2(560.0, 150.0 + haut_frein(ctx, l, 508.0)),
             Modale::Astuces => vec2(600.0, 214.0 + (conseils.len() + images.as_ref().map_or(1, |v| v.len())) as f32 * LIGNE_ASTUCE),
             // Sans rien à proposer, une phrase de deux lignes prend la place de la liste.
             Modale::Ajout(l) => vec2(520.0, (190.0 + if l.is_empty() { 30.0 } else { l.len().min(7) as f32 * 46.0 }).min(ecran.height() - 60.0)),
             Modale::Memoire(l) => vec2(580.0, (176.0 + l.len() as f32 * LIGNE_POSTE).min(ecran.height() - 40.0)),
             Modale::Place(_) => vec2(560.0, hauteur(ctx, "place", 290.0)),
-            Modale::Partie(_) => vec2(720.0, 590.0_f32.min(ecran.height() - 40.0)),
+            Modale::Bilan(_) | Modale::Partie(_) => vec2(720.0, 560.0_f32.min(ecran.height() - 40.0)),
             Modale::Comparer => vec2(680.0, hauteur(ctx, "comparer", 486.0)),
             Modale::Pilotes(_) => vec2(520.0, hauteur(ctx, "pilotes", 200.0)),
             Modale::Reparer(..) => vec2(560.0, hauteur(ctx, "réparer", 300.0)),
@@ -2705,13 +2718,13 @@ impl Fenetre {
             let mut b = ui.new_child(UiBuilder::new().max_rect(self.commandes).layout(Layout::right_to_left(Align::Center)));
             self.commandes(&mut b);
             fenetre(&mut c, r, |ui| match &mut m {
-                Modale::Bilan(b) => fermer |= self.bilan(ui, b, dt),
+                Modale::Bilan(b) => fermer |= self.partie(ui, &b.play, Some(&b.message), dt),
                 Modale::Frein(l) => fermer |= self.frein(ui, l, g),
                 Modale::Astuces => fermer |= astuces(ui, g, &conseils, images.as_deref()),
                 Modale::Ajout(l) => fermer |= self.ajout(ui, l),
                 Modale::Memoire(l) => fermer |= self.memoire(ui, l),
                 Modale::Place(p) => fermer |= self.place(ui, p),
-                Modale::Partie(p) => fermer |= self.partie(ui, p),
+                Modale::Partie(p) => fermer |= self.partie(ui, p, None, dt),
                 Modale::Comparer => fermer |= self.comparer(ui, g),
                 Modale::Reparer(t, on) => fermer |= self.reparer(ui, t, on),
                 Modale::Pilotes(l) => fermer |= self.remettre_pilotes(ui, l),
@@ -2789,123 +2802,62 @@ impl Fenetre {
         });
     }
 
-    fn bilan(&mut self, ui: &mut Ui, b: &Summary, dt: f32) -> bool {
-        let p = &b.play;
-        ui.label(RichText::new(&p.name).font(moyen(TEXTE)).color(discret()));
-        ui.label(RichText::new(if p.boosted { mot("Partie terminée", "Session over") } else { mot("Mesure terminée", "Reading done") }).font(gras(GROS)).color(BLANC));
-        texte(ui, &b.message, corps(TEXTE), blanc(215));
-        ui.add_space(8.0);
-        if let Some(l) = &p.limit {
-            bloc_frein(ui, l);
-            ui.add_space(4.0);
-        }
-        // Les chiffres montent jusqu'à leur valeur.
-        let k = ui.ctx().animate_value_with_time(Id::new(("bilan", self.modale_a as i64)), if dt > 0.0 { 1.0 } else { 0.0 }, 0.7);
-        let k = 1.0 - (1.0 - k).powi(3);
-        let mut c: Vec<(String, String)> = vec![(history::duration((p.secs as f32 * k) as u64), mot("de jeu", "played").into())];
-        if let Some(f) = p.fps {
-            c.push((format!("{:.0}", f.avg * k), dire!("images/s, {:.0} au pire", "fps, {:.0} at worst", f.low)));
-        }
-        if p.freed > 50 << 20 {
-            c.push((gb((p.freed as f64 * k as f64) as u64), mot("de mémoire libérés", "of memory freed").into()));
-        }
-        if let Some(h) = p.heat {
-            c.push((format!("{:.0} °C", h * k), mot("au plus chaud", "at the hottest").into()));
-        }
-        let (z, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
-        let l = z.width() / c.len().max(1) as f32;
-        for (i, (n, s)) in c.iter().enumerate() {
-            let x = z.left() + l * i as f32;
-            ui.painter().text(pos2(x, z.top() + 18.0), Align2::LEFT_CENTER, n, gras(GROS), BLANC);
-            ui.painter().text(pos2(x, z.top() + 46.0), Align2::LEFT_CENTER, s, corps(PETIT), discret());
-        }
-        if p.parts[0].is_some() {
-            ui.add_space(6.0);
-            let cols = part_colors(charte(ui.ctx()).accent);
-            let (z, _) = ui.allocate_exact_size(vec2(ui.available_width(), 158.0), Sense::hover());
-            let l = z.width() / 3.0;
-            for (i, nom) in [mot("Mémoire", "Memory"), mot("Processeur", "Processor"), mot("Graphique", "Graphics")].iter().enumerate() {
-                let r = Rect::from_min_size(z.min + vec2(l * i as f32, 0.0), vec2(l, z.height()));
-                let mut c = ui.new_child(UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center)));
-                let q = p.parts[i].unwrap_or_default();
-                let s = [
-                    Slice { name: mot("Jeu", "Game"), value: q.game * k, color: cols[0] },
-                    Slice { name: mot("Applis", "Apps"), value: q.apps * k, color: cols[1] },
-                    Slice { name: mot("Windows et le reste", "Windows and the rest"), value: q.other * k, color: cols[2] },
-                ];
-                let n = p.parts[i].map_or("–".into(), |q| format!("{:.0} %", q.game * k * 100.0));
-                donut(&mut c, &format!("b{nom}"), 124.0, &s, &n, mot("pour le jeu", "for the game"), false);
-                c.label(RichText::new(*nom).font(moyen(PETIT)).color(BLANC));
-            }
-        }
-        let bas = ui.max_rect();
-        let bas = Rect::from_min_max(pos2(bas.left(), bas.bottom() - 42.0), bas.max);
-        if p.parts[0].is_some() {
-            let c = part_colors(charte(ui.ctx()).accent);
-            let mut l = ui.new_child(UiBuilder::new().max_rect(bas).layout(Layout::left_to_right(Align::Center)));
-            l.spacing_mut().item_spacing.x = 12.0;
-            legende(&mut l, &[(mot("Jeu", "Game"), c[0]), (mot("Applis", "Apps"), c[1]), (mot("Reste", "Rest"), c[2])]);
-        }
-        let mut d = ui.new_child(UiBuilder::new().max_rect(bas).layout(Layout::right_to_left(Align::Center)));
-        let fermer = bouton(&mut d, "", mot("Fermer", "Close"), Genre::Verre, 36.0, true).clicked();
-        if p.trace.as_ref().is_some_and(Trace::sound) && bouton(&mut d, "", mot("Déroulé", "Timeline"), Genre::Verre, 42.0, true).clicked() {
-            self.ouvrir(&ui.ctx().clone(), Modale::Partie(Box::new(p.clone())));
-        }
-        fermer
-    }
-
-    /// Ce qui s'est passé pendant une partie, au fil du temps.
-    fn partie(&mut self, ui: &mut Ui, p: &Play) -> bool {
-        let Some(t) = &p.trace else { return true };
-        let d = &p.date;
+    /// Une partie, à sa fin ou depuis l'historique : ses chiffres, ses courbes, et qui utilisait
+    /// le PC. `fin` : ce que l'appli a remis en place.
+    fn partie(&mut self, ui: &mut Ui, p: &Play, fin: Option<&str>, dt: f32) -> bool {
         ui.label(RichText::new(&p.name).font(gras(MOYEN)).color(BLANC));
-        let mode = if p.boosted { mot("avec boost", "with boost") } else { mot("sans boost", "without boost") };
-        let duree = history::duration(p.secs);
-        texte(ui, &dire!("{} à {:02} h {:02}, {duree}, {mode}", "{}, {}:{:02}, {duree}, {mode}", jour(d), d.h, d.mi), corps(TEXTE), discret());
-        ui.add_space(4.0);
-        let mut c: Vec<(String, &str)> = vec![];
-        if let Some(f) = p.fps {
-            c.push((format!("{:.0}", f.avg), mot("images/s en moyenne", "fps on average")));
-            if let Some(m) = f.per_minute() {
-                let m = format!("{m:.1}");
-                c.push((if langue::anglais() { m } else { m.replace('.', ",") }, mot("saccades par minute", "stutters per minute")));
+        let sous = fin.map_or_else(
+            || {
+                let (d, duree) = (&p.date, history::duration(p.secs));
+                let mode = if p.boosted { mot("avec boost", "with boost") } else { mot("sans boost", "without boost") };
+                dire!("{} à {:02} h {:02}, {duree}, {mode}", "{}, {}:{:02}, {duree}, {mode}", jour(d), d.h, d.mi)
+            },
+            |m| dire!("Partie terminée. {m}", "Session over. {m}"),
+        );
+        texte(ui, &sous, corps(TEXTE), discret());
+        ui.add_space(8.0);
+        let trace = p.trace.as_ref().filter(|t| t.sound());
+        // Un onglet vide n'apprend rien : il n'est pas là.
+        let mut vues = vec![(Vue::Chiffres, mot("Chiffres", "Figures"))];
+        if trace.is_some() {
+            vues.push((Vue::Courbes, mot("Courbes", "Curves")));
+        }
+        if p.parts[0].is_some() {
+            vues.push((Vue::Parts, mot("Répartition", "Breakdown")));
+        }
+        let actuel = vues.iter().position(|v| v.0 == self.vue).unwrap_or(0);
+        if vues.len() > 1 {
+            let noms: Vec<(&str, String)> = vues.iter().map(|v| ("", v.1.to_string())).collect();
+            if let Some(i) = segments(ui, "vue", &noms, actuel, 34.0) {
+                self.vue = vues[i].0;
             }
+            ui.add_space(10.0);
         }
-        if let Some(m) = t.memory.iter().max().filter(|m| **m > 0) {
-            c.push((format!("{m} %"), mot("de mémoire au pire", "of memory at worst")));
-        }
-        if let Some(h) = p.heat {
-            c.push((format!("{h:.0} °C"), mot("au plus chaud", "at the hottest")));
-        }
-        let (z, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
-        let l = z.width() / c.len().max(1) as f32;
-        for (i, (n, s)) in c.iter().enumerate() {
-            let x = z.left() + l * i as f32;
-            ui.painter().text(pos2(x, z.top() + 18.0), Align2::LEFT_CENTER, n, gras(GROS), BLANC);
-            ui.painter().text(pos2(x, z.top() + 46.0), Align2::LEFT_CENTER, *s, corps(PETIT), discret());
-        }
-        ui.add_space(10.0);
         let tout = ui.max_rect();
         let bas = Rect::from_min_max(pos2(tout.left(), tout.bottom() - 40.0), tout.max);
-        let creux = t.dip();
-        let phrase = match creux {
-            Some(i) => {
-                let quand = history::duration(((i as f32 + 0.5) * t.step as f32) as u64);
-                dire!("Plus gros creux : {} images/s à {quand}, mémoire à {} %.", "Biggest drop: {} fps at {quand}, memory at {} %.", t.low[i], t.memory[i])
-            }
-            None if t.fps.iter().all(|f| *f == 0) => mot("Ce jeu n'a pas donné de mesure d'images.", "This game gave no frame reading.").into(),
-            None => mot("Aucun gros creux pendant cette partie.", "No big drop during this session.").into(),
-        };
+        let corps_ = Rect::from_min_max(ui.cursor().min, pos2(tout.right(), bas.top() - 12.0));
         let accent = charte(ui.ctx()).accent;
-        let graphe = Rect::from_min_max(ui.cursor().min, pos2(tout.right(), bas.top() - 44.0));
-        // Sous la courbe : le moment pointé par la souris, sinon le pire de la partie.
-        let lu = deroule(ui, graphe, t, creux, accent, history::duration);
-        ui.painter().text(pos2(tout.left(), bas.top() - 20.0), Align2::LEFT_CENTER, lu.unwrap_or(phrase), moyen(TEXTE), BLANC);
+        let cols = part_colors(accent);
         let mut g = ui.new_child(UiBuilder::new().max_rect(bas).layout(Layout::left_to_right(Align::Center)));
         g.spacing_mut().item_spacing.x = 14.0;
-        legende_deroule(&mut g, accent, t.hitches.iter().any(|h| *h > 0), t.away.iter().any(|a| *a > 0));
-        let mut b = ui.new_child(UiBuilder::new().max_rect(bas).layout(Layout::right_to_left(Align::Center)));
-        bouton(&mut b, "", mot("Fermer", "Close"), Genre::Verre, 36.0, true).clicked()
+        let mut c = ui.new_child(UiBuilder::new().max_rect(corps_).layout(Layout::top_down(Align::Min)));
+        match (vues[actuel].0, trace) {
+            (Vue::Courbes, Some(t)) => {
+                courbes_partie(&mut c, t, accent);
+                legende_deroule(&mut g, accent, t.hitches.iter().any(|h| *h > 0), t.away.iter().any(|a| *a > 0));
+            }
+            (Vue::Parts, _) => {
+                camemberts(&mut c, &p.parts, cols);
+                legende(&mut g, &[(mot("Jeu", "Game"), cols[0]), (mot("Applis", "Apps"), cols[1]), (mot("Reste", "Rest"), cols[2])]);
+            }
+            _ => {
+                // À la fin d'une partie, les chiffres montent jusqu'à leur valeur.
+                let k = if fin.is_some() { ui.ctx().animate_value_with_time(Id::new(("bilan", self.modale_a as i64)), if dt > 0.0 { 1.0 } else { 0.0 }, 0.7) } else { 1.0 };
+                chiffres_partie(&mut c, p, 1.0 - (1.0 - k).powi(3));
+            }
+        }
+        let mut d = ui.new_child(UiBuilder::new().max_rect(bas).layout(Layout::right_to_left(Align::Center)));
+        bouton(&mut d, "", mot("Fermer", "Close"), Genre::Verre, 36.0, true).clicked()
     }
 
     /// Avec et sans boost, mesure par mesure. Un écart qui tient du hasard est dit comme tel.
@@ -3268,6 +3220,80 @@ fn textes_frein(ctx: &Context, l: &Limit, w: f32) -> [Arc<Galley>; 2] {
 fn haut_frein(ctx: &Context, l: &Limit, w: f32) -> f32 {
     let [a, b] = textes_frein(ctx, l, w);
     a.size().y + b.size().y + 6.0 + 2.0 * 14.0
+}
+
+/// Les mesures d'une partie, en grand, puis ce qui l'a freinée. `k` : où en est leur montée.
+fn chiffres_partie(ui: &mut Ui, p: &Play, k: f32) {
+    let virgule = |v: f32| if langue::anglais() { format!("{v:.1}") } else { format!("{v:.1}").replace('.', ",") };
+    let mut c: Vec<(String, &str)> = vec![(history::duration((p.secs as f32 * k) as u64), mot("de jeu", "played"))];
+    if let Some(f) = p.fps {
+        c.push((format!("{:.0}", f.avg * k), mot("images/s en moyenne", "fps on average")));
+        c.push((format!("{:.0}", f.low * k), mot("images/s au pire", "fps at worst")));
+        if let Some(m) = f.per_minute() {
+            c.push((virgule(m * k), mot("saccades par minute", "stutters per minute")));
+        }
+    }
+    if let Some(m) = p.trace.as_ref().and_then(|t| t.memory.iter().max()).filter(|m| **m > 0) {
+        c.push((format!("{:.0} %", *m as f32 * k), mot("de mémoire au pire", "of memory at worst")));
+    }
+    if let Some(h) = p.heat {
+        c.push((format!("{:.0} °C", h * k), mot("au plus chaud", "at the hottest")));
+    }
+    if p.freed > 50 << 20 {
+        c.push((gb((p.freed as f64 * k as f64) as u64), mot("de mémoire libérés", "of memory freed")));
+    }
+    const LIGNE: f32 = 70.0;
+    // Quatre par ligne. À cinq ou six, deux lignes de trois sont plus régulières.
+    let n = if matches!(c.len(), 5 | 6) { 3 } else { 4 };
+    let (z, _) = ui.allocate_exact_size(vec2(ui.available_width(), LIGNE * c.len().div_ceil(n) as f32), Sense::hover());
+    for (i, (v, s)) in c.iter().enumerate() {
+        let o = z.min + vec2(z.width() / n as f32 * (i % n) as f32, LIGNE * (i / n) as f32);
+        ui.painter().text(o + vec2(0.0, 18.0), Align2::LEFT_CENTER, v, gras(GROS), BLANC);
+        ui.painter().text(o + vec2(0.0, 46.0), Align2::LEFT_CENTER, *s, corps(PETIT), discret());
+    }
+    if let Some(l) = &p.limit {
+        ui.add_space(6.0);
+        bloc_frein(ui, l);
+    }
+}
+
+/// Ce qui s'est passé pendant une partie, au fil du temps.
+fn courbes_partie(ui: &mut Ui, t: &Trace, accent: Color32) {
+    let creux = t.dip();
+    let phrase = match creux {
+        Some(i) => {
+            let quand = history::duration(((i as f32 + 0.5) * t.step as f32) as u64);
+            dire!("Plus gros creux : {} images/s à {quand}, mémoire à {} %.", "Biggest drop: {} fps at {quand}, memory at {} %.", t.low[i], t.memory[i])
+        }
+        None if t.fps.iter().all(|f| *f == 0) => mot("Ce jeu n'a pas donné de mesure d'images.", "This game gave no frame reading.").into(),
+        None => mot("Aucun gros creux pendant cette partie.", "No big drop during this session.").into(),
+    };
+    let r = ui.max_rect();
+    // Sous la courbe : le moment pointé par la souris, sinon le pire de la partie.
+    let lu = deroule(ui, Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - 30.0)), t, creux, accent, history::duration);
+    ui.painter().text(pos2(r.left(), r.bottom() - 8.0), Align2::LEFT_CENTER, lu.unwrap_or(phrase), moyen(TEXTE), BLANC);
+}
+
+/// Qui utilisait la mémoire, le processeur et la carte graphique, en moyenne sur la partie.
+fn camemberts(ui: &mut Ui, parts: &[Option<Parts>; 3], cols: [Color32; 4]) {
+    let z = ui.max_rect();
+    let l = z.width() / 3.0;
+    let taille = (z.height() - 70.0).min(l - 30.0).min(190.0);
+    let haut = ((z.height() - taille - 34.0) / 2.0).max(0.0);
+    for (i, nom) in [mot("Mémoire", "Memory"), mot("Processeur", "Processor"), mot("Carte graphique", "Graphics card")].iter().enumerate() {
+        let r = Rect::from_min_size(z.min + vec2(l * i as f32, haut), vec2(l, z.height() - haut));
+        let mut c = ui.new_child(UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center)));
+        c.spacing_mut().item_spacing.y = 10.0;
+        let q = parts[i].unwrap_or_default();
+        let s = [
+            Slice { name: mot("Jeu", "Game"), value: q.game, color: cols[0] },
+            Slice { name: mot("Applis", "Apps"), value: q.apps, color: cols[1] },
+            Slice { name: mot("Windows et le reste", "Windows and the rest"), value: q.other, color: cols[2] },
+        ];
+        let n = parts[i].map_or("–".into(), |q| format!("{:.0} %", q.game * 100.0));
+        donut(&mut c, nom, taille, &s, &n, mot("pour le jeu", "for the game"));
+        c.label(RichText::new(*nom).font(moyen(TEXTE)).color(BLANC));
+    }
 }
 
 fn bloc_frein(ui: &mut Ui, l: &Limit) {

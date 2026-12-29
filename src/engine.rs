@@ -23,7 +23,7 @@ use crate::games::{Game, Store};
 use crate::history::{self, Play, Setup};
 use crate::laptop;
 use crate::limits::{Facts, Tally};
-use crate::metrics::{self, Card, Mean, Probe, Sample};
+use crate::metrics::{self, Card, Mean, Parts, Probe, Sample};
 use crate::tidy;
 use crate::overlay::{self, Measure, Overlay, Reading, Shown};
 use crate::ram;
@@ -143,6 +143,9 @@ pub struct Live {
     pub sample: Sample,
     /// Température de la carte graphique, avec l'heure de la mesure.
     pub series: VecDeque<(Instant, f32)>,
+    /// Mémoire, processeur, carte graphique et disque : le jeu, les applis et le reste. Du
+    /// disque, on ne connaît que le total : il est rangé dans le reste.
+    pub flow: VecDeque<(Instant, [Option<Parts>; 4])>,
     pub card: Option<Card>,
     pub ready: bool,
     /// Dernière image dessinée : fenêtre réduite, on ralentit les mesures.
@@ -496,6 +499,11 @@ impl Engine {
         // Un point de plus que la durée montrée : la courbe touche le bord gauche.
         while l.series.get(1).is_some_and(|x| x.0.elapsed() > SPAN) {
             l.series.pop_front();
+        }
+        let disk = s.disk.map(|d| Parts { other: d.busy, ..Default::default() });
+        l.flow.push_back((Instant::now(), [Some(s.parts_mem), Some(s.parts_cpu), s.parts_gpu, disk]));
+        while l.flow.get(1).is_some_and(|x| x.0.elapsed() > SPAN) {
+            l.flow.pop_front();
         }
         l.sample = s;
         l.ready = true;

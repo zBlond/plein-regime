@@ -32,12 +32,22 @@ impl Parts {
     }
 }
 
+/// Le disque le plus occupé, et ce que lisent et écrivent tous les disques.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Disk {
+    /// Part du temps où il travaille, entre 0 et 1.
+    pub busy: f32,
+    /// Octets par seconde.
+    pub speed: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Sample {
     pub mem: Mem,
     pub parts_mem: Parts,
     pub parts_cpu: Parts,
     pub parts_gpu: Option<Parts>,
+    pub disk: Option<Disk>,
     /// Mémoire de la carte graphique : utilisée, totale.
     pub vram: Option<(u64, u64)>,
     pub heat: Option<f32>,
@@ -108,40 +118,13 @@ impl GpuCounters {
         }
     }
 
-    fn read(counter: isize) -> Vec<(String, f64)> {
-        if counter == 0 {
-            return vec![];
-        }
-        unsafe {
-            let (mut bytes, mut n) = (0u32, 0u32);
-            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut n, std::ptr::null_mut()) != PDH_MORE_DATA {
-                return vec![];
-            }
-            let mut buf = vec![0u64; bytes as usize / 8 + 64];
-            bytes = (buf.len() * 8) as u32;
-            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut n, items) != 0 {
-                return vec![];
-            }
-            (0..n as usize)
-                .map(|i| &*items.add(i))
-                .filter(|i| i.FmtValue.CStatus <= 1 && !i.szName.is_null())
-                .map(|i| {
-                    let len = (0..512).take_while(|k| *i.szName.add(*k) != 0).count();
-                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(i.szName, len));
-                    (name, i.FmtValue.Anonymous.doubleValue)
-                })
-                .collect()
-        }
-    }
-
     /// (part par processus sur le moteur le plus chargé, mémoire utilisée)
     fn sample(&mut self) -> Option<(HashMap<u32, f32>, u64)> {
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
             return None;
         }
-        let used = Self::read(self.memory).iter().map(|(_, v)| *v as u64).max().unwrap_or(0);
-        Some((busiest_engine(&Self::read(self.engines)), used))
+        let used = read(self.memory).iter().map(|(_, v)| *v as u64).max().unwrap_or(0);
+        Some((busiest_engine(&read(self.engines)), used))
     }
 }
 
@@ -149,6 +132,77 @@ impl Drop for GpuCounters {
     fn drop(&mut self) {
         unsafe { PdhCloseQuery(self.query) };
     }
+}
+
+/// Toutes les valeurs d'un compteur, avec leur nom.
+fn read(counter: isize) -> Vec<(String, f64)> {
+    if counter == 0 {
+        return vec![];
+    }
+    unsafe {
+        let (mut bytes, mut n) = (0u32, 0u32);
+        if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut n, std::ptr::null_mut()) != PDH_MORE_DATA {
+            return vec![];
+        }
+        let mut buf = vec![0u64; bytes as usize / 8 + 64];
+        bytes = (buf.len() * 8) as u32;
+        let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+        if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut n, items) != 0 {
+            return vec![];
+        }
+        (0..n as usize)
+            .map(|i| &*items.add(i))
+            .filter(|i| i.FmtValue.CStatus <= 1 && !i.szName.is_null())
+            .map(|i| {
+                let len = (0..512).take_while(|k| *i.szName.add(*k) != 0).count();
+                let name = String::from_utf16_lossy(std::slice::from_raw_parts(i.szName, len));
+                (name, i.FmtValue.Anonymous.doubleValue)
+            })
+            .collect()
+    }
+}
+
+/// Compteurs des disques. À part : un PC peut avoir les uns sans les autres.
+struct DiskCounters {
+    query: isize,
+    idle: isize,
+    bytes: isize,
+}
+
+impl DiskCounters {
+    fn open() -> Option<DiskCounters> {
+        let mut d = DiskCounters { query: 0, idle: 0, bytes: 0 };
+        unsafe {
+            if PdhOpenQueryW(null(), 0, &mut d.query) != 0 {
+                return None;
+            }
+            // Refusé : `d` referme la demande en partant.
+            if PdhAddEnglishCounterW(d.query, wide("\\PhysicalDisk(*)\\% Idle Time").as_ptr(), 0, &mut d.idle) != 0 {
+                return None;
+            }
+            PdhAddEnglishCounterW(d.query, wide("\\PhysicalDisk(*)\\Disk Bytes/sec").as_ptr(), 0, &mut d.bytes);
+            PdhCollectQueryData(d.query);
+        }
+        Some(d)
+    }
+
+    fn sample(&mut self) -> Option<Disk> {
+        (unsafe { PdhCollectQueryData(self.query) } == 0).then_some(())?;
+        busiest_disk(&read(self.idle), &read(self.bytes))
+    }
+}
+
+impl Drop for DiskCounters {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+/// Noms types : « 0 C: », « 1 D: » et « _Total », la moyenne de tous.
+fn busiest_disk(idle: &[(String, f64)], bytes: &[(String, f64)]) -> Option<Disk> {
+    let one = |l: &'_ [(String, f64)]| l.iter().filter(|x| x.0 != "_Total").map(|x| x.1).collect::<Vec<_>>();
+    let rest = one(idle).into_iter().min_by(f64::total_cmp)?;
+    Some(Disk { busy: (1.0 - rest / 100.0).clamp(0.0, 1.0) as f32, speed: one(bytes).iter().sum() })
 }
 
 /// Comme le gestionnaire des tâches : une carte a plusieurs moteurs (3D, vidéo…),
@@ -221,6 +275,7 @@ pub struct Probe {
     when: Instant,
     cores: f64,
     gpu: Option<GpuCounters>,
+    disk: Option<DiskCounters>,
     vram_total: u64,
     threads: HashMap<u32, u64>,
     pages: Option<u32>,
@@ -237,6 +292,7 @@ impl Probe {
             when: Instant::now(),
             cores: std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64),
             gpu: GpuCounters::open(),
+            disk: DiskCounters::open(),
             vram_total: card.as_ref().map_or(0, |c| c.vram),
             threads: HashMap::new(),
             pages: win::pages_read(),
@@ -316,19 +372,21 @@ impl Probe {
             Parts::new(by.values().sum::<f32>().min(1.0), of(Kind::Game), of(Kind::App))
         });
         let vram = g.map(|(_, used)| used).filter(|u| *u > 0 && self.vram_total > 0).map(|u| (u, self.vram_total));
+        let disk = self.disk.as_mut().and_then(DiskCounters::sample);
         // Fausses valeurs graphiques, seulement pour les captures d'écran de test.
         #[cfg(feature = "demo")]
-        let (mem, parts_mem, parts_cpu, parts_gpu, vram, heat) = {
+        let (mem, parts_mem, parts_cpu, parts_gpu, vram, heat, disk) = {
             let t = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 600_000) as f32 / 9000.0;
-            let _ = (parts_mem, parts_cpu, parts_gpu, vram);
+            let _ = (parts_mem, parts_cpu, parts_gpu, vram, disk);
             let j = if game.is_empty() { 0.0 } else { 0.33 };
             let m = Mem { total: 17_000_000_000, free: 4_300_000_000, promised: 12_000_000_000 };
             (m, Parts { game: j, apps: 0.27, other: 0.2 }, Parts { game: j, apps: 0.11 + 0.06 * t.sin(), other: 0.12 + 0.05 * (t * 3.1).cos() },
-             Some(Parts { game: j * 1.9, apps: 0.09 + 0.05 * (t * 2.0).sin(), other: 0.03 }), Some((3_400_000_000u64, 6_442_450_944u64)), Some(63.0 + 4.0 * t.sin()))
+             Some(Parts { game: j * 1.9, apps: 0.09 + 0.05 * (t * 2.0).sin(), other: 0.03 }), Some((3_400_000_000u64, 6_442_450_944u64)), Some(63.0 + 4.0 * t.sin()),
+             Some(Disk { busy: (0.16 + 0.14 * (t * 5.0).sin() + 0.12 * (t * 2.3).cos()).max(0.02), speed: 41e6 * (1.2 + (t * 5.0).sin()) as f64 }))
         };
         #[cfg(not(feature = "demo"))]
         let heat = heat();
-        Sample { mem, parts_mem, parts_cpu, parts_gpu, vram, heat, apps: apps::running(list, &usage), thread, paging, nvidia, wanted, heaviest }
+        Sample { mem, parts_mem, parts_cpu, parts_gpu, disk, vram, heat, apps: apps::running(list, &usage), thread, paging, nvidia, wanted, heaviest }
     }
 }
 
@@ -377,5 +435,7 @@ pub fn self_check() -> bool {
         it("pid_11_luid_0x0_0x1_phys_0_eng_5_engtype_VideoDecode", 40.0),
         it("autre", 99.0),
     ]);
-    m.len() == 2 && (m[&10] - 0.6).abs() < 1e-3 && (m[&11] - 0.15).abs() < 1e-3
+    let d = busiest_disk(&[it("0 C:", 25.0), it("1 D:", 90.0), it("_Total", 57.5)], &[it("0 C:", 3e6), it("1 D:", 1e6), it("_Total", 4e6)]);
+    let disks = d == Some(Disk { busy: 0.75, speed: 4e6 }) && busiest_disk(&[], &[]).is_none();
+    disks && m.len() == 2 && (m[&10] - 0.6).abs() < 1e-3 && (m[&11] - 0.15).abs() < 1e-3
 }

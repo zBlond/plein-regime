@@ -122,6 +122,7 @@ fn main() {
         std::thread::sleep(Duration::from_secs(1));
         let s = p.sample(&["jeu.exe".into()], &apps::catalog(&[]));
         println!("mem {:?} cpu {:?} gpu {:?} temp {:?}", s.parts_mem, s.parts_cpu, s.parts_gpu, s.heat);
+        println!("disque {:?}", s.disk);
         println!("jeu en demande {} plus lourds {:?} barrettes {}", s.wanted, s.heaviest, ram::describe());
         println!("programmes {} fenêtres {:?}", win::usage().len(), win::windowed_programs());
         println!("écran principal seul: {} retour: {}", win::main_screen_only(), win::restore_screens());

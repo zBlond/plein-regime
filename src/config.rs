@@ -139,6 +139,8 @@ pub struct Config {
     pub language: Langue,
     /// Laisse en place, après la partie, les réglages de Windows qui ne gênent pas.
     pub keep: bool,
+    /// Mesure montrée en direct à l'accueil : mémoire, processeur, carte graphique ou disque.
+    pub watched: usize,
     /// Liste des parties repliée, dans l'historique.
     pub plays_hidden: bool,
 }
@@ -176,6 +178,7 @@ impl Default for Config {
             scale: 100,
             language: Langue::Fr,
             keep: false,
+            watched: 0,
             plays_hidden: false,
         }
     }
