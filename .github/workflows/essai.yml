@@ -40,9 +40,12 @@ jobs:
       - name: Remettre Windows Update en marche
         shell: pwsh
         run: |
-          Set-Service wuauserv -StartupType Manual
-          Start-Service wuauserv
-          Get-Service wuauserv, bits, dosvc, wscsvc | Format-Table Name, Status, StartType
+          $ErrorActionPreference = 'Continue'
+          sc.exe config wuauserv start= demand
+          sc.exe start wuauserv
+          $r = (Get-Service wuauserv, bits, dosvc, wscsvc, UsoSvc -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) $($_.Status) $($_.StartType)" }) -join ' ; '
+          echo "::notice title=services::$r"
+          exit 0
       - name: Dire
         run: |
           cat > dire.sh <<'F'
