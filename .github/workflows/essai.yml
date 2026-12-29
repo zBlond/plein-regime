@@ -57,22 +57,50 @@ jobs:
           F
       - run: bash dire.sh calculs ./essai.exe calculs
       - run: bash dire.sh etat ./essai.exe etat
-      - name: Ouvrir l'appli
+      - name: Pilote d'essai, signé pour cette machine seulement
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          $p = Start-Process ./PleinRegime.exe -PassThru
-          Start-Sleep 15
-          $r = "ouverte : $(-not $p.HasExited)`n" + (Get-Content "$env:APPDATA\PleinRegime\journal.txt" -Encoding utf8 | Out-String)
-          Stop-Process -Name PleinRegime -Force -ErrorAction SilentlyContinue
-          echo "::notice title=ouverture::$($r.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A'))"
+          $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Essai Plein Regime' -CertStoreLocation Cert:\LocalMachine\My
+          Export-Certificate $c -FilePath essai.cer | Out-Null
+          foreach ($s in 'Root', 'TrustedPublisher') { Import-Certificate essai.cer -CertStoreLocation "Cert:\LocalMachine\$s" | Out-Null }
+          $bin = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makecat.exe' | Sort-Object FullName | Select-Object -Last 1 | Split-Path
+          $n = 0
+          foreach ($v in @(@('v1', '01/01/2020,1.0.0.0'), @('v2', '01/01/2021,2.0.0.0'))) {
+            New-Item -ItemType Directory $v[0] | Out-Null
+            @"
+          [Version]
+          Signature="`$WINDOWS NT`$"
+          Class=System
+          ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+          Provider=%P%
+          DriverVer=$($v[1])
+          CatalogFile=essai.cat
+          PnpLockdown=1
+          [Manufacturer]
+          %P%=M,NTamd64
+          [M.NTamd64]
+          %D%=I,root\pleinregime_essai
+          [I.NT]
+          [I.NT.Services]
+          AddService=,2
+          [Strings]
+          P="Essai Plein Regime"
+          D="Appareil d'essai"
+          "@ | Set-Content "$($v[0])\essai.inf" -Encoding ascii
+            @"
+          [CatalogHeader]
+          Name=essai.cat
+          PublicVersion=0x0000001
+          EncodingType=0x00010001
+          CATATTR1=0x10010001:OSAttr:2:10.0
+          [CatalogFiles]
+          <hash>essai.inf=essai.inf
+          "@ | Set-Content "$($v[0])\essai.cdf" -Encoding ascii
+            Push-Location $v[0]
+            & "$bin\makecat.exe" essai.cdf
+            & "$bin\signtool.exe" sign /fd sha256 /sm /s My /n 'Essai Plein Regime' essai.cat
+            Pop-Location
+          }
           exit 0
-      - name: Antivirus
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          Update-MpSignature
-          $m = "C:\Program Files\Windows Defender\MpCmdRun.exe"
-          $r = (& $m -Scan -ScanType 3 -File "$pwd\PleinRegime.exe" -DisableRemediation | Out-String) + "code $LASTEXITCODE ; signatures $((Get-MpComputerStatus).AntivirusSignatureVersion)"
-          echo "::notice title=antivirus::$($r.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A'))"
-          exit 0
+      - run: bash dire.sh pilote ./essai.exe pilote "$(cygpath -w "$PWD")"

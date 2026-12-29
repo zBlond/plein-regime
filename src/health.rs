@@ -3,9 +3,9 @@
 //! Regarder ne change rien : les mises à jour en attente viennent
 //! de la dernière recherche faite par Windows. Seule la liste des applis à mettre à jour passe
 //! par Internet : c'est winget, l'outil de Microsoft, qui la demande. Sur demande, `repair` installe ce que Windows
-//! propose, avec l'outil de Windows lui-même. Il laisse de côté les pilotes d'appareils qui
-//! marchent, les micrologiciels (BIOS) et les changements de version de Windows : là, le
-//! risque dépasse le gain.
+//! propose, avec l'outil de Windows lui-même. Chaque pilote est vérifié, et l'ancien revient
+//! s'il casse quelque chose (voir `drivers`). Les micrologiciels (BIOS) et les changements de
+//! version de Windows sont laissés de côté : là, le risque dépasse le gain.
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -15,15 +15,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows_sys::Win32::Foundation::{SysAllocString, SysFreeString, SysStringLen, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{SysAllocString, SysFreeString, SysStringLen};
 use windows_sys::Win32::System::Com::{CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows_sys::Win32::System::SecurityCenter::*;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
 use crate::config::log;
+use crate::drivers::{self, Device, Offer, Pulse};
 use crate::engine::gb;
 use crate::langue::{anglais, mot};
 use crate::store::{self, Outcome, Upgrade};
@@ -69,6 +68,8 @@ pub struct Todo {
     pub updates: usize,
     /// Appareils en panne, pour lesquels chercher un pilote.
     pub devices: Vec<String>,
+    /// Appareils qui marchent, mais dont le pilote a une nouvelle version.
+    pub drivers: Vec<String>,
     pub apps: Vec<Upgrade>,
     /// Fichiers temporaires à supprimer, en octets.
     pub temp: u64,
@@ -104,19 +105,29 @@ pub fn look(tried: bool) -> Report {
     let apps = std::thread::spawn(store::upgrades);
     let (disk, temp) = disk();
     todo.temp = temp;
-    let faulty = faulty();
-    if let (Some(l), false) = (&faulty, tried) {
-        todo.devices.clone_from(l);
-    }
-    let (updates, n) = updates();
+    let all = drivers::present();
+    let faulty = all.as_ref().map(|l| names(l.iter().filter(|d| d.broken())));
+    let (updates, n, newer) = updates(all.as_deref().unwrap_or_default());
     todo.updates = n;
+    if !tried {
+        todo.devices = faulty.clone().unwrap_or_default();
+        todo.drivers = newer;
+    }
     let apps = apps.join().ok().flatten();
     let app = applis(apps.as_deref(), tried);
     if !tried {
         todo.apps = apps.unwrap_or_default();
     }
     let last = wear::battery().map_or_else(restart, battery);
-    Report { checks: vec![updates, app, devices(faulty, tried), security(), disk, last], todo }
+    Report { checks: vec![updates, app, devices(faulty, &todo.drivers, tried), security(), disk, last], todo }
+}
+
+/// Noms des appareils, sans doublon.
+fn names<'a>(l: impl Iterator<Item = &'a Device>) -> Vec<String> {
+    let mut l: Vec<String> = l.map(|d| d.name.clone()).collect();
+    l.sort();
+    l.dedup();
+    l
 }
 
 /// Un PC qui a besoin de tout, pour les captures de test.
@@ -129,12 +140,12 @@ fn false_report(tried: bool) -> Report {
     let checks = vec![
         if tried { Check::new(mot("Mises à jour", "Updates"), Level::Bad, mot("Redémarre le PC pour finir la dernière.", "Restart the PC to finish the last one.")).open(see(), UPDATES, "") } else { bad(mot("Mises à jour", "Updates"), mot("2 mises à jour de Windows attendent.", "2 Windows updates are waiting.")) },
         applis(Some(&apps), tried),
-        devices(Some(l.clone()), tried),
+        devices(Some(l.clone()), &[], tried),
         Check::new(mot("Sécurité", "Security"), Level::Good, mot("Antivirus et pare-feu actifs.", "Antivirus and firewall on.")),
         bad(mot("Disque", "Drive"), &dire!("{} de fichiers temporaires à supprimer.", "{} of temporary files to delete.", gb(6 << 30))),
         battery(54),
     ];
-    Report { checks, todo: if tried { Todo::default() } else { Todo { updates: 2, devices: l, apps, temp: 6 << 30 } } }
+    Report { checks, todo: if tried { Todo::default() } else { Todo { updates: 2, devices: l, drivers: vec!["Intel(R) Wi-Fi 6 AX201 160MHz".into(), "Realtek(R) Audio".into()], apps, temp: 6 << 30 } } }
 }
 
 // ───────────────────────── Mises à jour ─────────────────────────
@@ -171,14 +182,15 @@ fn reboot_wanted() -> bool {
     Object::create("Microsoft.Update.SystemInfo").and_then(|o| o.get("RebootRequired")?.flag()) == Some(true)
 }
 
-fn updates() -> (Check, usize) {
+/// Les mises à jour de Windows, leur nombre, et les appareils qui ont un nouveau pilote.
+fn updates(all: &[Device]) -> (Check, usize, Vec<String>) {
     let title = mot("Mises à jour", "Updates");
     let _com = Com::start();
     if reboot_wanted() {
-        return (Check::new(title, Level::Bad, mot("Redémarre le PC pour finir la dernière.", "Restart the PC to finish the last one.")).open(see(), UPDATES, ""), 0);
+        return (Check::new(title, Level::Bad, mot("Redémarre le PC pour finir la dernière.", "Restart the PC to finish the last one.")).open(see(), UPDATES, ""), 0, vec![]);
     }
-    let Some(session) = Object::create("Microsoft.Update.Session") else { return (Check::silent(title).open(see(), UPDATES, ""), 0) };
-    let Some(l) = search(&session, false, SOFTWARE) else { return (Check::silent(title).open(see(), UPDATES, ""), 0) };
+    let Some(session) = Object::create("Microsoft.Update.Session") else { return (Check::silent(title).open(see(), UPDATES, ""), 0, vec![]) };
+    let Some(l) = search(&session, false, SOFTWARE) else { return (Check::silent(title).open(see(), UPDATES, ""), 0, vec![]) };
     let n = l.iter().filter(|u| wanted(u)).count();
     let days = win::uptime().as_secs() / 86_400;
     let c = match n {
@@ -188,7 +200,9 @@ fn updates() -> (Check, usize) {
         1 => Check::new(title, Level::Bad, mot("Une mise à jour de Windows attend.", "One Windows update is waiting.")),
         n => Check::new(title, Level::Bad, dire!("{n} mises à jour de Windows attendent.", "{n} Windows updates are waiting.")),
     };
-    (c, n)
+    let new = search(&session, false, DRIVERS).unwrap_or_default();
+    let new = names(new.iter().filter_map(|u| drivers::target(&offer(u), all)).filter(|d| !d.broken()));
+    (c, n, new)
 }
 
 /// Ce que Windows propose. Hors ligne : ce qu'il sait déjà, sans aller le redemander.
@@ -216,12 +230,16 @@ fn wanted(u: &Object) -> bool {
     !own && upgrade == Some(false)
 }
 
-/// Un pilote pour un appareil en panne. Un pilote qui marche n'est jamais remplacé, et un
-/// micrologiciel jamais installé : une coupure au mauvais moment peut bloquer le PC.
-fn repairs(u: &Object) -> bool {
-    let class = u.get("DriverClass").and_then(|c| c.string()).unwrap_or_default();
-    let problem = u.get("DeviceProblemNumber").and_then(|p| p.int()).unwrap_or(0);
-    problem > 0 && serious(problem as u32) && !class.is_empty() && !class.eq_ignore_ascii_case("Firmware")
+fn offer(u: &Object) -> Offer {
+    let text = |n| u.get(n).and_then(|v| v.string()).unwrap_or_default();
+    Offer { class: text("DriverClass"), hardware: text("DriverHardwareID"), date: u.get("DriverVerDate").and_then(|v| v.day()) }
+}
+
+/// Le PC a-t-il Internet ? Windows le sait déjà : rien n'est envoyé.
+pub fn internet() -> bool {
+    const NETWORKS: GUID = GUID::from_u128(0xdcb00c01_570f_4a9b_8d69_199fdba5723b);
+    let _com = Com::start();
+    Object::of(&NETWORKS).and_then(|o| o.get("IsConnectedToInternet")?.flag()) == Some(true)
 }
 
 /// Ce qu'une réparation a donné.
@@ -231,6 +249,9 @@ pub struct Done {
     pub failed: Vec<String>,
     pub freed: u64,
     pub reboot: bool,
+    pub drivers: usize,
+    /// Pilotes remis comme avant, et pourquoi.
+    pub undone: Vec<(String, &'static str)>,
     pub apps: usize,
     pub apps_failed: Vec<String>,
     /// Windows n'a pas pu créer de point de restauration.
@@ -251,6 +272,14 @@ impl Done {
             1 => l.push(mot("Une mise à jour installée.", "One update installed.").into()),
             n => l.push(dire!("{n} mises à jour installées.", "{n} updates installed.")),
         }
+        match self.drivers {
+            0 => {}
+            1 => l.push(mot("Un pilote installé et vérifié.", "One driver installed and checked.").into()),
+            n => l.push(dire!("{n} pilotes installés et vérifiés.", "{n} drivers installed and checked.")),
+        }
+        for (n, why) in &self.undone {
+            l.push(dire!("Ancien pilote remis pour {n} : {why}.", "Previous driver put back for {n}: {why}."));
+        }
         if !self.failed.is_empty() {
             l.push(dire!("{} à faire dans la page de Windows.", "{} to do on the Windows page.", self.failed.len()));
         }
@@ -265,11 +294,11 @@ impl Done {
         if self.freed > 0 {
             l.push(dire!("{} libérés sur le disque.", "{} freed on the drive.", gb(self.freed)));
         }
-        if self.no_way_back && self.installed > 0 {
+        if self.no_way_back && self.installed + self.drivers > 0 {
             l.push(mot("Sans point de restauration : la protection de Windows est coupée.", "Without a restore point: Windows protection is off.").into());
         }
         if self.reboot {
-            l.push(mot("Redémarre le PC pour finir.", "Restart the PC to finish.").into());
+            l.push(if self.drivers > 0 { mot("Redémarre le PC, puis rouvre l'appli : elle vérifiera les pilotes.", "Restart the PC, then reopen the app: it will check the drivers.") } else { mot("Redémarre le PC pour finir.", "Restart the PC to finish.") }.into());
         }
         if l.is_empty() {
             l.push(mot("Windows n'a rien trouvé de plus à installer.", "Windows found nothing more to install.").into());
@@ -291,6 +320,15 @@ pub fn repair(todo: &Todo, say: impl Fn(String)) -> Done {
     let d = work(todo, say);
     BUSY.store(false, Ordering::Relaxed);
     d
+}
+
+/// Remet les anciens pilotes. Rend ceux que Windows a refusés.
+pub fn put_back() -> Vec<String> {
+    BUSY.store(true, Ordering::Relaxed);
+    let _com = Com::start();
+    let failed = drivers::Book::load().undo_all();
+    BUSY.store(false, Ordering::Relaxed);
+    failed
 }
 
 fn work(todo: &Todo, say: impl Fn(String)) -> Done {
@@ -320,7 +358,8 @@ fn work(todo: &Todo, say: impl Fn(String)) -> Done {
             }
         }
     }
-    if todo.updates == 0 && todo.devices.is_empty() {
+    let devices = !todo.devices.is_empty() || !todo.drivers.is_empty();
+    if todo.updates == 0 && !devices {
         return d;
     }
     let _com = Com::start();
@@ -336,20 +375,64 @@ fn work(todo: &Todo, say: impl Fn(String)) -> Done {
             None => d.offline = true,
         }
     }
-    if !todo.devices.is_empty() {
+    // Un appareil en panne, ou un de ceux que la personne a laissés cochés.
+    let mine = |u: &Object, all: &[Device]| drivers::target(&offer(u), all).filter(|t| t.broken() || todo.drivers.contains(&t.name)).cloned();
+    let mut pilots = vec![];
+    if devices {
+        let all = drivers::present().unwrap_or_default();
         match search(&session, true, DRIVERS) {
-            Some(l) => list.extend(l.into_iter().filter(repairs)),
+            Some(l) => pilots.extend(l.into_iter().filter(|u| mine(u, &all).is_some())),
             None => d.offline = true,
         }
     }
-    if list.is_empty() {
+    if list.is_empty() && pilots.is_empty() {
         return d;
     }
     say(mot("Création d'un point de restauration…", "Creating a restore point…").into());
     d.no_way_back = !restore_point();
-    log(&format!("état du PC : {} à installer, point de restauration {}", list.len(), if d.no_way_back { "refusé" } else { "créé" }));
-    let total = list.len();
-    for (i, u) in list.iter().enumerate() {
+    log(&format!("état du PC : {} mises à jour et {} pilotes à installer, point de restauration {}", list.len(), pilots.len(), if d.no_way_back { "refusé" } else { "créé" }));
+    let total = list.len() + pilots.len();
+    let mut book = drivers::Book::load();
+    for (i, u) in pilots.iter().enumerate() {
+        // Un pilote déjà posé a pu servir à deux appareils : on regarde de nouveau.
+        let Some(t) = mine(u, &drivers::present().unwrap_or_default()) else { continue };
+        say(dire!("Pilote {} sur {total} : {}", "Driver {} of {total}: {}", i + 1, t.name));
+        let before = Pulse::take();
+        book.add(&t, &before);
+        match install(&session, u) {
+            Some((true, true)) => {
+                // Vérifié à la prochaine ouverture de l'appli, une fois le PC redémarré.
+                d.drivers += 1;
+                d.reboot = true;
+                log(&format!("  pilote posé, à vérifier après le redémarrage : {}", t.name));
+            }
+            Some((true, false)) => {
+                say(dire!("Vérification : {}", "Checking: {}", t.name));
+                match before.check() {
+                    None => {
+                        book.trust();
+                        d.drivers += 1;
+                        log(&format!("  pilote installé et vérifié : {}", t.name));
+                    }
+                    Some(why) => {
+                        say(dire!("Retour à l'ancien pilote : {}", "Going back to the previous driver: {}", t.name));
+                        log(&format!("  pilote de {} : {why}", t.name));
+                        if book.undo_last() {
+                            d.undone.push((t.name, why));
+                        } else {
+                            d.failed.push(t.name);
+                        }
+                    }
+                }
+            }
+            r => {
+                book.forget_last();
+                log(&format!("  pilote non installé : {} {}", t.name, if r.is_some() { "(échec)" } else { "(à faire dans Windows)" }));
+                d.failed.push(t.name);
+            }
+        }
+    }
+    for (i, u) in list.iter().enumerate().map(|(i, u)| (i + pilots.len(), u)) {
         let n = name(u);
         say(if total == 1 { dire!("Installation : {n}", "Installing: {n}") } else { dire!("Installation {} sur {total} : {n}", "Installing {} of {total}: {n}", i + 1) });
         match install(&session, u) {
@@ -394,14 +477,6 @@ fn install(session: &Object, u: &Object) -> Option<(bool, bool)> {
     Some((r.is_some_and(|r| fine(&r)), reboot))
 }
 
-/// Une fonction d'une bibliothèque de Windows, si ce Windows l'a.
-fn system(dll: &str, name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
-    unsafe {
-        let m = LoadLibraryExW(wide(dll).as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if m.is_null() { None } else { GetProcAddress(m, name.as_ptr() as *const u8) }
-    }
-}
-
 /// Demande à Windows un point de restauration. Refusé si la protection du système est coupée.
 fn restore_point() -> bool {
     #[repr(C, packed)]
@@ -419,7 +494,7 @@ fn restore_point() -> bool {
     const BEGIN: u32 = 100;
     const END: u32 = 101;
     const DRIVER: u32 = 10;
-    let Some(f) = system("srclient.dll", c"SRSetRestorePointW") else { return false };
+    let Some(f) = win::system("srclient.dll", c"SRSetRestorePointW") else { return false };
     let set: unsafe extern "system" fn(*const Info, *mut Status) -> i32 = unsafe { std::mem::transmute(f) };
     // Un fil à part : si Windows ne répond pas, on continue sans lui.
     let (tx, rx) = std::sync::mpsc::channel();
@@ -448,7 +523,7 @@ fn restore_point() -> bool {
 fn security() -> Check {
     let title = mot("Sécurité", "Security");
     let health = |who: i32| {
-        let f = system("wscapi.dll", c"WscGetSecurityProviderHealth")?;
+        let f = win::system("wscapi.dll", c"WscGetSecurityProviderHealth")?;
         let ask: unsafe extern "system" fn(u32, *mut i32) -> i32 = unsafe { std::mem::transmute(f) };
         let mut h = WSC_SECURITY_PROVIDER_HEALTH_NOTMONITORED;
         // « Non surveillé » n'est pas une panne : Windows ne sait pas.
@@ -467,50 +542,20 @@ fn security() -> Check {
 
 // ───────────────────────── Pilotes ─────────────────────────
 
-/// Appareils branchés que Windows n'arrive pas à faire marcher.
-fn faulty() -> Option<Vec<String>> {
-    unsafe {
-        let set = SetupDiGetClassDevsW(null(), null(), null_mut(), DIGCF_ALLCLASSES | DIGCF_PRESENT);
-        if set == INVALID_HANDLE_VALUE as isize {
-            return None;
-        }
-        let mut out: Vec<String> = vec![];
-        let mut i = 0;
-        loop {
-            let mut d: SP_DEVINFO_DATA = zeroed();
-            d.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
-            if SetupDiEnumDeviceInfo(set, i, &mut d) == 0 {
-                break;
-            }
-            i += 1;
-            let (mut status, mut problem) = (0, 0);
-            if CM_Get_DevNode_Status(&mut status, &mut problem, d.DevInst, 0) != CR_SUCCESS || status & DN_HAS_PROBLEM == 0 || !serious(problem) {
-                continue;
-            }
-            let read = |what| {
-                let mut b = [0u16; 256];
-                let ok = SetupDiGetDeviceRegistryPropertyW(set, &d, what, null_mut(), b.as_mut_ptr() as *mut u8, size_of_val(&b) as u32, null_mut()) != 0;
-                ok.then(|| String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())])).filter(|s| !s.trim().is_empty())
-            };
-            out.push(read(SPDRP_FRIENDLYNAME).or_else(|| read(SPDRP_DEVICEDESC)).unwrap_or_else(|| mot("Appareil inconnu", "Unknown device").into()));
-        }
-        SetupDiDestroyDeviceInfoList(set);
-        out.sort();
-        out.dedup();
-        Some(out)
-    }
-}
+/// Ce que le bouton « Revenir en arrière » ouvre : l'appli elle-même, pas une page de Windows.
+pub const UNDO: &str = "pilotes";
 
-/// Coupé par l'utilisateur, débranché, ou en attente d'un redémarrage : ce n'est pas une panne.
-fn serious(problem: u32) -> bool {
-    ![CM_PROB_DISABLED, CM_PROB_HARDWARE_DISABLED, CM_PROB_PHANTOM, CM_PROB_NEED_RESTART, CM_PROB_HELD_FOR_EJECT].contains(&problem)
-}
-
-fn devices(faulty: Option<Vec<String>>, tried: bool) -> Check {
+fn devices(faulty: Option<Vec<String>>, newer: &[String], tried: bool) -> Check {
     let title = mot("Pilotes", "Drivers");
     let Some(l) = faulty else { return Check::silent(title) };
     let text = match &l[..] {
-        [] => return graphics(title),
+        [] => {
+            return match newer {
+                [] => settled(title),
+                [a] => Check::new(title, Level::Hint, dire!("{a} : nouvelle version.", "{a}: new version.")),
+                l => Check::new(title, Level::Hint, dire!("{} pilotes ont une nouvelle version.", "{} drivers have a new version.", l.len())),
+            }
+        }
         [a] if tried => dire!("Rien trouvé pour « {a} » : va sur le site de sa marque.", "Nothing found for “{a}”: go to its maker's website."),
         [a] => dire!("« {a} » ne marche pas.", "“{a}” does not work."),
         [a, l @ ..] => dire!("« {a} » et {} de plus ne marchent pas.", "“{a}” and {} more do not work.", l.len()),
@@ -518,6 +563,16 @@ fn devices(faulty: Option<Vec<String>>, tried: bool) -> Check {
     let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let c = Check::new(title, Level::Bad, text);
     if tried { c.open(see(), format!("{windows}\\System32\\mmc.exe"), "devmgmt.msc") } else { c }
+}
+
+/// Rien à installer. Des pilotes changés il y a peu se remettent d'un clic.
+fn settled(title: &'static str) -> Check {
+    let b = drivers::Book::load();
+    let Some(day) = b.swaps.iter().map(|s| s.when).max() else { return graphics(title) };
+    let n = b.swaps.len();
+    let when = dire!("{:02}/{:02}", "{1:02}/{0:02}", day[2], day[1]);
+    let text = if n == 1 { dire!("Un pilote changé le {when}.", "One driver changed on {when}.") } else { dire!("{n} pilotes changés, le {when}.", "{n} drivers changed, on {when}.") };
+    Check::new(title, Level::Good, text).open(mot("Revenir en arrière", "Go back"), UNDO, "")
 }
 
 /// Date du pilote de la carte graphique la plus puissante, et son fabricant. Seulement les
@@ -530,18 +585,11 @@ fn graphics_driver() -> Option<(String, [u32; 3])> {
         let (who, date): (String, String) = (c.get_value("ProviderName").ok()?, c.get_value("DriverDate").ok()?);
         let desc: String = c.get_value("DriverDesc").ok()?;
         here.contains(&desc).then_some(())?;
-        Some((who, date_of(&date)?))
+        Some((who, drivers::day(&date)?))
     });
     // Un portable a deux cartes : celle qui fait tourner les jeux d'abord.
     let rank = |w: &str| ["nvidia", "advanced micro", "amd", "intel"].iter().position(|m| w.to_lowercase().contains(m)).unwrap_or(9);
     all.filter(|(w, _)| rank(w) < 9).min_by_key(|(w, _)| rank(w))
-}
-
-/// « 11-20-2026 » : mois, jour, année.
-fn date_of(s: &str) -> Option<[u32; 3]> {
-    let l: Vec<u32> = s.split(['-', '/']).filter_map(|x| x.trim().parse().ok()).collect();
-    let [m, d, y] = l[..] else { return None };
-    ((1..=12).contains(&m) && (1..=31).contains(&d) && y > 2000).then_some([y, m, d])
 }
 
 /// Tous les appareils marchent : reste l'âge du pilote de la carte graphique.
@@ -707,6 +755,10 @@ impl Value {
     fn text(s: &str) -> Value {
         Value { kind: 8, data: unsafe { SysAllocString(wide(s).as_ptr()) } as u64, ..Value::EMPTY }
     }
+    /// Une date de Windows : des jours depuis le 30 décembre 1899.
+    fn day(&self) -> Option<drivers::Day> {
+        (self.kind == 7).then(|| drivers::from_1899(f64::from_bits(self.data))).flatten()
+    }
     fn flag(&self) -> Option<bool> {
         (self.kind == 11).then_some(self.data as u16 != 0)
     }
@@ -754,9 +806,14 @@ struct Object(*mut c_void);
 
 impl Object {
     fn create(name: &str) -> Option<Object> {
+        let mut id = unsafe { zeroed::<GUID>() };
+        (unsafe { CLSIDFromProgID(wide(name).as_ptr(), &mut id) } >= 0).then(|| Object::of(&id))?
+    }
+
+    fn of(id: &GUID) -> Option<Object> {
         unsafe {
-            let (mut id, mut o) = (zeroed::<GUID>(), null_mut());
-            (CLSIDFromProgID(wide(name).as_ptr(), &mut id) >= 0 && CoCreateInstance(&id, null_mut(), CLSCTX_ALL, &IDISPATCH, &mut o) >= 0 && !o.is_null()).then_some(Object(o))
+            let mut o = null_mut();
+            (CoCreateInstance(id, null_mut(), CLSCTX_ALL, &IDISPATCH, &mut o) >= 0 && !o.is_null()).then_some(Object(o))
         }
     }
 
@@ -837,16 +894,9 @@ pub fn sweep_check() -> bool {
 
 pub fn self_check() -> bool {
     size_of::<Value>() == 24
-        && date_of("11-20-2026") == Some([2026, 11, 20])
-        && date_of("6-21-2006").is_some()
-        && date_of("20-11-2026").is_none()
-        && date_of("").is_none()
+        && drivers::self_check()
         && wear::self_check()
         && store::self_check()
-        && serious(28)
-        && serious(43)
-        && !serious(CM_PROB_DISABLED)
-        && !serious(CM_PROB_PHANTOM)
 }
 
 /// Appelle par leur nom des objets que Windows a toujours : texte, objet, nombre et retour.
@@ -880,6 +930,8 @@ pub fn trial() -> Vec<String> {
     l.push(format!("pilote graphique {:?}, cartes {:?}", graphics_driver(), win::adapters()));
     let _com = Com::start();
     l.push(format!("redémarrage attendu : {}", reboot_wanted()));
+    let all = drivers::present().unwrap_or_default();
+    l.push(format!("{} appareils, {} avec une date, {:?}", all.len(), all.iter().filter(|d| d.dated()).count(), Pulse::take()));
     let Some(session) = Object::create("Microsoft.Update.Session") else {
         l.push("pas de session de mise à jour".into());
         return l;
@@ -893,9 +945,9 @@ pub fn trial() -> Vec<String> {
                 for u in &u {
                     let eula = u.get("EulaAccepted").and_then(|v| v.flag());
                     let asks = u.object("InstallationBehavior", GET, &[]).and_then(|b| b.get("CanRequestUserInput")?.flag());
-                    let class = u.get("DriverClass").and_then(|c| c.string());
-                    let problem = u.get("DeviceProblemNumber").and_then(|p| p.int());
-                    l.push(format!("  {} | voulue {} | contrat {eula:?} | question {asks:?} | classe {class:?} problème {problem:?} réparerait {}", name(u), wanted(u), repairs(u)));
+                    let o = offer(u);
+                    let to = drivers::target(&o, &all).map(|d| d.name.clone());
+                    l.push(format!("  {} | voulue {} | contrat {eula:?} | question {asks:?} | {o:?} pour {to:?}", name(u), wanted(u)));
                 }
             }
         }

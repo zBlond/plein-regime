@@ -4,6 +4,7 @@ pub mod apps;
 pub mod art;
 pub mod charts;
 pub mod config;
+pub mod drivers;
 pub mod engine;
 pub mod fps;
 pub mod flou;

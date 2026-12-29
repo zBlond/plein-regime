@@ -544,20 +544,43 @@ fn tlauncher() -> Game {
 }
 
 /// Cherche tous les jeux. Peut prendre quelques secondes : à lancer à part.
+/// Jeux que l'appli connaît d'avance : programmes, images et anticheat. Elle ne montre que ceux
+/// qui sont sur ce PC.
+fn known() -> [(Game, fn(&str) -> bool); 5] {
+    [
+        (wuthering_waves(), |n| n.contains("wuthering waves")),
+        (seven_deadly_sins(), |n| n.contains("seven deadly sins") && n.contains("origin")),
+        (valorant(), |n| n == "valorant"),
+        (roblox(), |n| n == "roblox"),
+        (tlauncher(), |n| n.contains("tlauncher")),
+    ]
+}
+
+/// Le jeu connu à qui appartient ce programme, quand on l'ajoute à la main.
+pub fn known_for(exe: &Path) -> Option<Game> {
+    let own = file_name(exe);
+    // Java fait tourner bien d'autres jeux que Minecraft.
+    if own.to_lowercase().starts_with("java") {
+        return None;
+    }
+    known().into_iter().map(|k| k.0).find(|g| g.processes.iter().any(|p| p.eq_ignore_ascii_case(&own)))
+}
+
+/// Parmi les jeux trouvés, celui de ce programme.
+pub fn same<'a>(exe: &Path, found: &'a [Game]) -> Option<&'a Game> {
+    let known = known_for(exe).map(|g| g.id);
+    let place = |p: &str| Path::new(p).parent().map(|d| text(d).to_lowercase());
+    let here = place(&text(exe));
+    found.iter().find(|g| known.as_ref() == Some(&g.id) || here.is_some() && g.main_exes.iter().chain((g.store != Store::Steam).then_some(&g.target)).any(|p| p.contains('\\') && place(p) == here))
+}
+
 pub fn detect() -> Vec<Game> {
     let steam = steam_root().map(|r| steam_games(&r)).unwrap_or_default();
     let epic = epic_games();
     let mut stores: Vec<Game> = steam.into_iter().chain(epic).collect();
 
     let mut favourites = vec![];
-    let known: [(Game, fn(&str) -> bool); 5] = [
-        (wuthering_waves(), |n| n.contains("wuthering waves")),
-        (seven_deadly_sins(), |n| n.contains("seven deadly sins") && n.contains("origin")),
-        (valorant(), |n| n == "valorant"),
-        (roblox(), |n| n == "roblox"),
-        (tlauncher(), |n| n.contains("tlauncher")),
-    ];
-    for (mut g, same) in known {
+    for (mut g, same) in known() {
         // Steam déclare aussi ses jeux à Windows : le même serait trouvé deux fois.
         // On garde la version de Steam ou d'Epic, qui a les images.
         if let Some(i) = stores.iter().position(|s| same(&s.name.to_lowercase())) {
@@ -574,7 +597,10 @@ pub fn detect() -> Vec<Game> {
             }
             g = Game { id: g.id, protected: g.protected || s.protected, ..s };
         }
-        favourites.push(g);
+        // Absent de ce PC, il n'aurait ni image ni programme : il n'a rien à faire dans la liste.
+        if g.found() {
+            favourites.push(g);
+        }
     }
     stores.sort_by_key(|g| g.name.to_lowercase());
     favourites.extend(stores);

@@ -14,6 +14,7 @@ use crate::charts::*;
 use crate::config::{self, Accent, Config, CustomApp, Options, Profile};
 use crate::engine::{diagnose, gb, strictest, Advice, Engine, Fix, Outcome, Phase, Run, Summary, SPAN};
 use crate::games::{self, Game, Store};
+use crate::drivers;
 use crate::health;
 use crate::history::{self, Gap, Play, Versuses};
 use crate::images::{self, Look};
@@ -64,6 +65,8 @@ enum Modale {
     Comparer,
     /// Ce que « Tout régler » va faire, avant de le faire.
     Reparer(health::Todo, Vec<bool>),
+    /// Remettre les anciens pilotes de ces appareils.
+    Pilotes(Vec<String>),
 }
 
 /// État du PC : ce qui a été vu, et l'étape en cours s'il y en a une.
@@ -404,6 +407,7 @@ impl Fenetre {
             // Nouvelle version téléchargée : la copie lancée au démarrage suit.
             std::thread::spawn(|| win::set_autostart(true));
         }
+        f.verifier_pilotes(&ctx);
         f
     }
 
@@ -488,9 +492,6 @@ impl Fenetre {
     fn aller(&mut self, ctx: &Context, p: Page) {
         if p == Page::Windows {
             self.menage = Some(tidy::read());
-            if self.sante.lock().unwrap().vu.is_none() {
-                self.ausculter(ctx);
-            }
         }
         self.page = p;
         self.menu = None;
@@ -543,15 +544,14 @@ impl Fenetre {
             }
             let c = Game { protected: games::guarded(&c), ..c };
             match self.jeux.iter_mut().find(|g| g.id == c.id) {
-                Some(g) if !g.found() || g.custom => *g = c,
+                Some(g) if g.custom => *g = c,
                 Some(_) => {}
                 None => self.jeux.push(c),
             }
         }
         self.jeux.retain(|g| !self.cfg.hidden_games.contains(&g.id));
         if !self.jeux.iter().any(|g| g.id == self.cfg.selected) {
-            let premier = self.jeux.iter().find(|g| g.found()).or(self.jeux.first());
-            self.cfg.selected = premier.map(|g| g.id.clone()).unwrap_or_default();
+            self.cfg.selected = self.jeux.first().map(|g| g.id.clone()).unwrap_or_default();
             // Il passe à l'accueil : il lui faut sa grande image, pas seulement sa vignette.
             if let Some(g) = self.jeu() {
                 self.demander_image(g);
@@ -619,13 +619,22 @@ impl Fenetre {
         self.trouves.iter().chain(&self.jeux).flat_map(|g| g.processes.clone()).collect()
     }
 
-    fn choisir_programme(&mut self, ctx: &Context, pour: Option<Game>) {
+    fn choisir_programme(&mut self, ctx: &Context) {
         let Some(p) = rfd::FileDialog::new().set_title(mot("Choisis le programme du jeu", "Choose the game program")).add_filter(mot("Programme", "Program"), &["exe"]).pick_file()
         else {
             return;
         };
+        // Déjà trouvé sur ce PC, puis retiré de la liste : il revient tel qu'il était.
+        if let Some(id) = games::same(&p, &self.trouves).map(|g| g.id.clone()) {
+            self.cfg.hidden_games.remove(&id);
+            self.remettre();
+            self.choisir(ctx, id);
+            return;
+        }
         let mut g = games::from_exe(&p);
-        if let Some(vide) = pour {
+        // Un jeu connu, installé ailleurs que d'habitude : il garde son nom, son image et ce
+        // qu'on sait de son anticheat.
+        if let Some(vide) = games::known_for(&p) {
             g.id = vide.id;
             g.name = vide.name;
             g.protected |= vide.protected;
@@ -1147,9 +1156,8 @@ impl Fenetre {
         };
         // Au repos, rien à signaler : le nom du jeu suffit.
         let etat = match phase {
-            Phase::Idle if g.id.is_empty() && !self.charge => Some(("", mot("Ta liste est vide : ajoute un jeu dans « Jeux »", "Your list is empty: add a game in “Games”"))),
+            Phase::Idle if g.id.is_empty() && !self.charge => Some(("", mot("Ajoute celui que tu veux booster", "Add the one you want to boost"))),
             Phase::Idle if g.id.is_empty() => Some(("", mot("Recherche de tes jeux…", "Looking for your games…"))),
-            Phase::Idle if !g.found() => Some((ico::TRIANGLE_ALERT, mot("Pas trouvé sur ce PC", "Not found on this PC"))),
             Phase::Idle if suivie => Some(("", mot("Partie sans boost", "Session without boost"))),
             Phase::Idle => None,
             Phase::Boosting => Some(("", mot("Préparation du PC…", "Getting the PC ready…"))),
@@ -1165,7 +1173,12 @@ impl Fenetre {
                 ui.label(RichText::new(s).font(moyen(TEXTE)).color(blanc(225)));
             });
         }
-        grand_titre(&mut c, if g.id.is_empty() { mot("Un instant", "One moment") } else { &g.name });
+        let titre = match (g.id.is_empty(), self.charge) {
+            (true, true) => mot("Un instant", "One moment"),
+            (true, _) => mot("Aucun jeu trouvé", "No game found"),
+            _ => &g.name,
+        };
+        grand_titre(&mut c, titre);
         let derniere = self.parties.iter().rev().find(|p| p.id == g.id).cloned();
         let ligne = match (phase == Phase::Playing || suivie, st_since) {
             (true, Some(s)) => {
@@ -1201,10 +1214,9 @@ impl Fenetre {
         );
         b.spacing_mut().item_spacing.x = 10.0;
         match phase {
-            Phase::Idle if g.id.is_empty() => {}
-            Phase::Idle if !g.found() => {
-                if bouton(&mut b, "", mot("Localiser le jeu", "Locate the game"), Genre::Plein, H, true).clicked() {
-                    self.choisir_programme(&ctx, Some(g.clone()));
+            Phase::Idle if g.id.is_empty() => {
+                if !self.charge && bouton(&mut b, "", mot("Ajouter un jeu", "Add a game"), Genre::Plein, H, true).clicked() {
+                    self.choisir_programme(&ctx);
                 }
             }
             Phase::Idle => {
@@ -1547,13 +1559,12 @@ impl Fenetre {
             };
             let x = self.look(&g.id);
             let p = ui.painter();
-            let gris = if g.found() { Color32::WHITE } else { Color32::from_gray(120) };
             p.add(Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(56) }.as_shape(b, cr));
-            p.add(epaint::RectShape::filled(b, cr, gris).with_texture(x.fond.id(), Rect::from_min_max(pos2(0.2, 0.0), pos2(0.8, 1.0))));
+            p.add(epaint::RectShape::filled(b, cr, Color32::WHITE).with_texture(x.fond.id(), Rect::from_min_max(pos2(0.2, 0.0), pos2(0.8, 1.0))));
             // Toujours le logo du jeu, entier : une image large serait coupée ici.
             let ci = Rect::from_center_size(b.center() - vec2(0.0, h * 0.09), Vec2::splat(l * 0.48));
             match &x.icone {
-                Some(ic) => Image::new(ic).tint(gris).paint_at(ui, ci),
+                Some(ic) => Image::new(ic).paint_at(ui, ci),
                 None => {
                     p.text(ci.center(), Align2::CENTER_CENTER, initiale(&g.name), gras(l * 0.34), blanc(210));
                 }
@@ -1576,11 +1587,7 @@ impl Fenetre {
             let avant: u64 = self.effacees.iter().filter(|e| e.0 == g.id).map(|e| e.2).sum();
             let joue = avant + self.parties.iter().filter(|q| q.id == g.id).map(|q| q.secs).sum::<u64>();
             // Une deuxième ligne seulement si elle dit quelque chose.
-            let sous = match (g.found(), joue) {
-                (false, _) => mot("À localiser", "To locate").to_string(),
-                (_, 0) => String::new(),
-                (_, s) => dire!("{} de jeu", "{} played", history::duration(s)),
-            };
+            let sous = if joue == 0 { String::new() } else { dire!("{} de jeu", "{} played", history::duration(joue)) };
             let y = b.bottom() - if sous.is_empty() { 29.0 } else { 38.0 };
             p.galley(pos2(b.left() + 14.0, y - ga.size().y / 2.0), ga, c1);
             p.text(pos2(b.left() + 14.0, b.bottom() - 17.0), Align2::LEFT_CENTER, sous, corps(PETIT), c2);
@@ -1617,12 +1624,7 @@ impl Fenetre {
         } else if let Some(id) = choisi {
             self.choisir(&ctx, id);
         } else if ajout && libre {
-            self.choisir_programme(&ctx, None);
-        }
-        let absents = self.trouves.iter().filter(|g| self.cfg.hidden_games.contains(&g.id)).count();
-        if absents > 0 && libre && bouton(ui, "", &dire!("Remettre les jeux retirés ({absents})", "Put removed games back ({absents})"), Genre::Verre, 34.0, true).clicked() {
-            self.cfg.hidden_games.clear();
-            self.remettre();
+            self.choisir_programme(&ctx);
         }
         if self.charge {
             ui.horizontal(|ui| {
@@ -2294,7 +2296,7 @@ impl Fenetre {
         let (z, _) = ui.allocate_exact_size(vec2(w, dessus + h2), Sense::hover());
         let a = ((w - GAP) * 0.5).round();
         let mut change = false;
-        let vu = self.bloc(ui, Rect::from_min_size(z.min, vec2(w, h0)), |s, ui| s.etat_pc(ui, libre));
+        let vu = self.bloc(ui, Rect::from_min_size(z.min, vec2(w, h0)), |s, ui| s.etat_pc(ui));
         retenir(&ctx, "état du pc", vu);
         let vu = self.bloc(ui, Rect::from_min_size(z.min + vec2(0.0, h0 + GAP), vec2(w, h1)), |s, ui| change |= s.windows_haut(ui, &etat));
         retenir(&ctx, "alléger", vu);
@@ -2415,14 +2417,16 @@ impl Fenetre {
     }
 
     /// Six vérifications, et un bouton qui règle ce qui peut l'être.
-    fn etat_pc(&mut self, ui: &mut Ui, libre: bool) {
+    fn etat_pc(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let (vu, etape, bilan) = {
-            let mut s = self.sante.lock().unwrap();
-            (s.vu.clone(), s.etape.clone(), s.bilan.take())
+        let (vu, etape) = {
+            let s = self.sante.lock().unwrap();
+            (s.vu.clone(), s.etape.clone())
         };
-        if let Some(b) = bilan {
-            self.message = Some(b);
+        // Un jeu est ouvert, même sans boost : ni recherche, ni installation à côté.
+        let libre = self.moteur.phase() == Phase::Idle;
+        if vu.is_none() && etape.is_none() && libre {
+            self.ausculter(&ctx);
         }
         let todo = vu.as_ref().map(|v| v.todo.clone()).unwrap_or_default();
         entete(ui, mot("État du PC", "PC status"), |b| {
@@ -2433,7 +2437,7 @@ impl Fenetre {
                 return;
             }
             if !todo.is_empty() && bouton(b, "", mot("Tout régler", "Fix it all"), Genre::Plein, TITRE_H, libre).clicked() {
-                self.ouvrir(&ctx, Modale::Reparer(todo.clone(), todo.apps.iter().map(|a| a.safe()).collect()));
+                self.ouvrir(&ctx, Modale::Reparer(todo.clone(), todo.drivers.iter().map(|_| true).chain(todo.apps.iter().map(|a| a.safe())).collect()));
             }
             if bouton(b, "", mot("Vérifier", "Check again"), Genre::Verre, TITRE_H, libre).clicked() {
                 self.ausculter(&ctx);
@@ -2442,6 +2446,9 @@ impl Fenetre {
         ui.add_space(2.0);
         const CASE: f32 = 46.0;
         let (z, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0 * CASE), Sense::hover());
+        if vu.is_none() && !libre {
+            ui.painter().text(z.left_top() + vec2(0.0, 10.0), Align2::LEFT_CENTER, mot("La vérification se fera après ta partie.", "The check will run after your session."), corps(TEXTE), discret());
+        }
         let checks = vu.map(|v| v.checks).unwrap_or_default();
         let l = ((z.width() - 2.0 * 20.0) / 3.0).floor();
         for (i, c) in checks.iter().enumerate() {
@@ -2451,7 +2458,11 @@ impl Fenetre {
                 let mut b = ui.new_child(UiBuilder::new().max_rect(r).layout(Layout::right_to_left(Align::Center)));
                 let b = bouton(&mut b, "", nom, Genre::Verre, 28.0, true);
                 if b.clicked() {
-                    win::launch(cible, args);
+                    if cible == health::UNDO {
+                        self.ouvrir(&ctx, Modale::Pilotes(drivers::Book::load().swaps.into_iter().map(|s| s.name).collect()));
+                    } else {
+                        win::launch(cible, args);
+                    }
                 }
                 droite = b.rect.left() - 10.0;
             }
@@ -2489,34 +2500,41 @@ impl Fenetre {
         if t.temp > 0 {
             l.push(dire!("Supprimer {} de fichiers temporaires de plus d'une semaine. C'est définitif.", "Delete {} of temporary files over a week old. This is permanent.", gb(t.temp)));
         }
-        if !t.apps.is_empty() {
-            l.push(mot("Mettre à jour ces applis. Enregistre ton travail : celles qui sont ouvertes peuvent se fermer. Lancer accepte leurs conditions.", "Update these apps. Save your work: the open ones may close. Starting accepts their terms.").into());
-        }
-        for x in &l {
+        let ligne = |ui: &mut Ui, x: &str| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                symbole(ui, ico::CHECK, 18.0, sur_teinte(charte(&ctx).accent));
+                symbole(ui, ico::CHECK, 18.0, sur_teinte(charte(ui.ctx()).accent));
                 texte(ui, x, corps(TEXTE), BLANC);
             });
-        }
-        if !t.apps.is_empty() {
-            // Une longue liste défile : les boutons restent à l'écran.
-            eframe::egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+        };
+        l.iter().for_each(|x| ligne(ui, x));
+        let (pilotes, applis) = on.split_at_mut(t.drivers.len());
+        // Une longue liste défile : les boutons restent à l'écran.
+        let cocher = |ui: &mut Ui, id: &str, noms: Vec<&str>, on: &mut [bool]| {
+            eframe::egui::ScrollArea::vertical().id_salt(id).max_height(120.0).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
-                    for (a, on) in t.apps.iter().zip(on.iter_mut()) {
-                        if etiquette(ui, &a.name, "", *on) {
+                    for (n, on) in noms.into_iter().zip(on) {
+                        if etiquette(ui, n, "", *on) {
                             *on = !*on;
                         }
                     }
                 });
                 ui.add_space(6.0);
             });
+        };
+        if !t.drivers.is_empty() {
+            ligne(ui, mot("Mettre à jour ces pilotes. Chacun est vérifié, et l'ancien revient tout seul si quelque chose ne marche plus.", "Update these drivers. Each one is checked, and the previous one comes back on its own if something stops working."));
+            cocher(ui, "pilotes", t.drivers.iter().map(String::as_str).collect(), pilotes);
         }
-        let installe = t.updates > 0 || !t.devices.is_empty();
+        if !t.apps.is_empty() {
+            ligne(ui, mot("Mettre à jour ces applis. Enregistre ton travail : celles qui sont ouvertes peuvent se fermer. Lancer accepte leurs conditions.", "Update these apps. Save your work: the open ones may close. Starting accepts their terms."));
+            cocher(ui, "applis", t.apps.iter().map(|a| a.name.as_str()).collect(), applis);
+        }
+        let installe = t.updates > 0 || !t.devices.is_empty() || pilotes.contains(&true);
         if installe {
             ui.add_space(4.0);
-            texte(ui, mot("Windows crée d'abord un point de restauration, si sa protection est active. Laisse le PC branché et l'appli ouverte : ça peut durer 30 minutes et l'écran peut clignoter. Un pilote qui marche n'est jamais remplacé, et le BIOS jamais touché.", "Windows first creates a restore point, if its protection is on. Keep the PC plugged in and the app open: it can take 30 minutes, and the screen may flicker. A working driver is never replaced, and the BIOS is never touched."), corps(TEXTE), discret());
+            texte(ui, mot("Windows crée d'abord un point de restauration, si sa protection est active. Laisse le PC branché et l'appli ouverte : ça peut durer 30 minutes, et Internet ou le son peuvent se couper un instant.", "Windows first creates a restore point, if its protection is on. Keep the PC plugged in and the app open: it can take 30 minutes, and the Internet or the sound may drop for a moment."), corps(TEXTE), discret());
         }
         let batterie = installe && win::on_battery();
         if batterie {
@@ -2527,7 +2545,8 @@ impl Fenetre {
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), Layout::right_to_left(Align::Center), |d| {
             fermer |= bouton(d, "", mot("Annuler", "Cancel"), Genre::Verre, 38.0, true).clicked();
             let mut choisi = t.clone();
-            let mut garde = on.iter();
+            let mut garde = pilotes.iter().chain(applis.iter());
+            choisi.drivers.retain(|_| garde.next() == Some(&true));
             choisi.apps.retain(|_| garde.next() == Some(&true));
             if bouton(d, "", mot("Lancer", "Start"), Genre::Plein, 38.0, !batterie && !choisi.is_empty()).clicked() {
                 self.lancer_reparation(&ctx, choisi);
@@ -2536,6 +2555,57 @@ impl Fenetre {
         });
         retenir(&ctx, "réparer", ui.cursor().top() - haut + 40.0);
         fermer
+    }
+
+    /// Avant de remettre les anciens pilotes.
+    fn remettre_pilotes(&mut self, ui: &mut Ui, l: &[String]) -> bool {
+        let ctx = ui.ctx().clone();
+        let haut = ui.cursor().top();
+        ui.label(RichText::new(mot("Remettre les anciens pilotes ?", "Put the previous drivers back?")).font(gras(MOYEN)).color(BLANC));
+        ui.add_space(4.0);
+        texte(ui, &l.join(", "), corps(TEXTE), BLANC);
+        texte(ui, mot("À faire si un appareil marche moins bien depuis la mise à jour. Internet ou le son peuvent se couper un instant.", "Do this if a device works less well since the update. The Internet or the sound may drop for a moment."), corps(TEXTE), discret());
+        ui.add_space(8.0);
+        let mut fermer = false;
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), Layout::right_to_left(Align::Center), |d| {
+            fermer |= bouton(d, "", mot("Annuler", "Cancel"), Genre::Verre, 38.0, true).clicked();
+            if bouton(d, "", mot("Remettre", "Put back"), Genre::Plein, 38.0, true).clicked() {
+                fermer = true;
+                let (sante, ctx) = (self.sante.clone(), ctx.clone());
+                sante.lock().unwrap().etape = Some(mot("Retour aux anciens pilotes…", "Going back to the previous drivers…").into());
+                std::thread::spawn(move || {
+                    let non = health::put_back();
+                    let dit = if non.is_empty() { mot("Anciens pilotes remis. Redémarre le PC si un appareil ne marche pas encore.", "Previous drivers are back. Restart the PC if a device does not work yet.").into() } else { dire!("Windows a refusé de remettre : {}. Utilise le point de restauration.", "Windows refused to put back: {}. Use the restore point.", non.join(", ")) };
+                    let vu = health::look(false);
+                    *sante.lock().unwrap() = Sante { vu: Some(vu), etape: None, bilan: Some(dit) };
+                    ctx.request_repaint();
+                });
+            }
+        });
+        retenir(&ctx, "pilotes", ui.cursor().top() - haut + 40.0);
+        fermer
+    }
+
+    /// Des pilotes attendaient un redémarrage : marchent-ils ? Regardé une fois, à l'ouverture.
+    fn verifier_pilotes(&self, ctx: &Context) {
+        if !drivers::waiting() {
+            return;
+        }
+        let (sante, ctx, e) = (self.sante.clone(), ctx.clone(), self.moteur.clone());
+        sante.lock().unwrap().etape = Some(mot("Vérification des nouveaux pilotes…", "Checking the new drivers…").into());
+        std::thread::spawn(move || {
+            // Le temps que Windows finisse de démarrer, et que la partie en cours se termine.
+            std::thread::sleep(Duration::from_secs(20));
+            while e.phase() != Phase::Idle {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            let bilan = drivers::after_restart();
+            let mut s = sante.lock().unwrap();
+            s.etape = None;
+            s.bilan = bilan;
+            drop(s);
+            ctx.request_repaint();
+        });
     }
 
     fn lancer_reparation(&self, ctx: &Context, t: health::Todo) {
@@ -2614,6 +2684,7 @@ impl Fenetre {
             Modale::Place(_) => vec2(560.0, hauteur(ctx, "place", 290.0)),
             Modale::Partie(_) => vec2(720.0, 590.0_f32.min(ecran.height() - 40.0)),
             Modale::Comparer => vec2(680.0, hauteur(ctx, "comparer", 486.0)),
+            Modale::Pilotes(_) => vec2(520.0, hauteur(ctx, "pilotes", 200.0)),
             Modale::Reparer(..) => vec2(560.0, hauteur(ctx, "réparer", 300.0)),
         };
         let r = Rect::from_center_size(ecran.center(), taille);
@@ -2641,6 +2712,7 @@ impl Fenetre {
                 Modale::Partie(p) => fermer |= self.partie(ui, p),
                 Modale::Comparer => fermer |= self.comparer(ui, g),
                 Modale::Reparer(t, on) => fermer |= self.reparer(ui, t, on),
+                Modale::Pilotes(l) => fermer |= self.remettre_pilotes(ui, l),
             });
         });
         // Un bouton de la fenêtre a pu en ouvrir une autre.
@@ -3723,6 +3795,9 @@ impl eframe::App for Fenetre {
                 }
             }
             self.phase_vue = phase;
+        }
+        if let Some(b) = self.sante.lock().unwrap().bilan.take() {
+            self.message = Some(b);
         }
         // Fermer la fenêtre pendant un boost : on remet d'abord tout en état, dans un fil
         // à part pour que ça marche même si l'affichage est bloqué.

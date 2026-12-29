@@ -1105,6 +1105,15 @@ pub fn now() -> Date {
     }
 }
 
+/// Une fonction d'une bibliothèque de Windows, si ce Windows l'a.
+pub fn system(dll: &str, name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    unsafe {
+        let m = LoadLibraryExW(wide(dll).as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if m.is_null() { None } else { GetProcAddress(m, name.as_ptr() as *const u8) }
+    }
+}
+
 /// Empêche le PC de s'endormir, le temps d'une installation.
 pub fn stay_awake(on: bool) {
     unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };

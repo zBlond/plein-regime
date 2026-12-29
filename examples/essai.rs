@@ -1,5 +1,5 @@
 //! Essai complet sous console : applique, vérifie, rétablit, compare.
-use pleinregime::{apps, art, config::Config, engine::*, fps, games, health, history, images, laptop, limits, metrics, ram, store, tidy, trace, upscale, win};
+use pleinregime::{apps, art, config::Config, drivers, engine::*, fps, games, health, history, images, laptop, limits, metrics, ram, store, tidy, trace, upscale, win};
 use std::time::{Duration, Instant};
 
 fn reg(path: &str, name: &str) -> String {
@@ -37,6 +37,23 @@ fn attendre(e: &Engine, p: Phase, s: u64) -> bool {
     false
 }
 
+/// Un appareil imaginaire, pour y poser un pilote d'essai.
+fn creer(id: &str) -> bool {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+    let w = |s: &str| s.encode_utf16().chain([0, 0]).collect::<Vec<u16>>();
+    let system = windows_sys::core::GUID::from_u128(0x4d36e97d_e325_11ce_bfc1_08002be10318);
+    unsafe {
+        let set = SetupDiCreateDeviceInfoList(&system, null_mut());
+        let mut d: SP_DEVINFO_DATA = std::mem::zeroed();
+        d.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        let ids = w(id);
+        SetupDiCreateDeviceInfoW(set, w("PLEINREGIME").as_ptr(), &system, null(), null_mut(), DICD_GENERATE_ID, &mut d) != 0
+            && SetupDiSetDeviceRegistryPropertyW(set, &mut d, SPDRP_HARDWAREID, ids.as_ptr() as *const u8, ids.len() as u32 * 2) != 0
+            && SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &d) != 0
+    }
+}
+
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     if arg == "detecter" {
@@ -51,6 +68,29 @@ fn main() {
         println!("appels par nom {} calculs {} ménage {}", health::call_check(), health::self_check(), health::sweep_check());
         health::trial().iter().for_each(|l| println!("{l}"));
         println!("{}", store::trial());
+        return;
+    }
+    // Un pilote d'essai, sans programme : version 1, version 2, puis retour à la 1.
+    if arg == "pilote" {
+        let id = "root\\pleinregime_essai";
+        let dir = std::env::args().nth(2).unwrap_or_default();
+        let put = |v: &str| {
+            let r = std::process::Command::new("pnputil").args(["/add-driver", &format!("{dir}\\{v}\\essai.inf"), "/install"]).output();
+            println!("pose {v} : {:?}", r.map(|r| (r.status.code(), String::from_utf8_lossy(&r.stdout).replace("\r\n", " | "))));
+            std::thread::sleep(Duration::from_secs(3));
+            println!("  en place : {:?}", drivers::trial(id));
+        };
+        println!("appareil créé : {}", creer(id));
+        put("v1");
+        let old = drivers::trial(id).map(|t| t.2).unwrap_or_default();
+        let before = drivers::Pulse::take();
+        put("v2");
+        println!("rien de perdu : {:?}", before.check());
+        println!("retour (Windows, réserve) : {:?}", drivers::trial_back(id, "refuse"));
+        println!("  en place : {:?}", drivers::trial(id));
+        put("v2");
+        println!("retour par la réserve, {old} : {}", drivers::trial_again(&old));
+        println!("  en place : {:?}", drivers::trial(id));
         return;
     }
     if arg == "appli" {
