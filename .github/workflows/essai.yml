@@ -56,8 +56,23 @@ jobs:
           echo "::notice title=$t::$(echo "$r" | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0}')"
           F
       - run: bash dire.sh calculs ./essai.exe calculs
-      - run: bash dire.sh winget cmd //c "winget --version & where winget & winget list --upgrade-available --source winget --accept-source-agreements"
       - run: bash dire.sh etat ./essai.exe etat
-      - run: bash dire.sh installe ./essai.exe installe
-      - run: bash dire.sh appli ./essai.exe appli
-      - run: bash dire.sh etat2 ./essai.exe etat
+      - name: Ouvrir l'appli
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $p = Start-Process ./PleinRegime.exe -PassThru
+          Start-Sleep 15
+          $r = "ouverte : $(-not $p.HasExited)`n" + (Get-Content "$env:APPDATA\PleinRegime\journal.txt" -Encoding utf8 | Out-String)
+          Stop-Process -Name PleinRegime -Force -ErrorAction SilentlyContinue
+          echo "::notice title=ouverture::$($r.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A'))"
+          exit 0
+      - name: Antivirus
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Update-MpSignature
+          $m = "C:\Program Files\Windows Defender\MpCmdRun.exe"
+          $r = (& $m -Scan -ScanType 3 -File "$pwd\PleinRegime.exe" -DisableRemediation | Out-String) + "code $LASTEXITCODE ; signatures $((Get-MpComputerStatus).AntivirusSignatureVersion)"
+          echo "::notice title=antivirus::$($r.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A'))"
+          exit 0

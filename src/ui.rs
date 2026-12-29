@@ -2433,7 +2433,7 @@ impl Fenetre {
                 return;
             }
             if !todo.is_empty() && bouton(b, "", mot("Tout régler", "Fix it all"), Genre::Plein, TITRE_H, libre).clicked() {
-                self.ouvrir(&ctx, Modale::Reparer(todo.clone(), vec![true; todo.apps.len()]));
+                self.ouvrir(&ctx, Modale::Reparer(todo.clone(), todo.apps.iter().map(|a| a.safe()).collect()));
             }
             if bouton(b, "", mot("Vérifier", "Check again"), Genre::Verre, TITRE_H, libre).clicked() {
                 self.ausculter(&ctx);

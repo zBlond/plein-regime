@@ -52,12 +52,27 @@ fn run(args: &[&str], limit: Duration) -> Option<(u32, String)> {
     Some((code, reader.join().ok()?))
 }
 
+/// Celles-là se tiennent à jour toutes seules, et la dernière est winget lui-même.
+const OWN: &[&str] = &["Microsoft.Edge", "Microsoft.EdgeWebView2Runtime", "Microsoft.AppInstaller"];
+
+/// Bases de données et outils de développeur : une nouvelle version peut casser ce qui s'en
+/// sert. Proposés, mais pas cochés d'avance.
+const CAREFUL: &[&str] = &["mongodb", "postgresql", "mysql", "mariadb", "sqlserver", "openssl", "llvm", "python", "nodejs", "jdk", "docker", "visualstudio", "golang", "rubyinstaller", "virtualbox", "vmware"];
+
+impl Upgrade {
+    /// À cocher d'avance ?
+    pub fn safe(&self) -> bool {
+        let id = self.id.to_lowercase();
+        !CAREFUL.iter().any(|c| id.contains(c))
+    }
+}
+
 /// Applis qui ont une version plus récente. Rien : winget est absent ou n'a pas répondu.
 pub fn upgrades() -> Option<Vec<Upgrade>> {
     /// Aucune mise à jour : winget le dit par ce code.
     const NOTHING: u32 = 0x8A15_002B;
     let (code, text) = run(&["upgrade"], Duration::from_secs(60))?;
-    (code == 0 || code == NOTHING).then(|| parse(&text))
+    (code == 0 || code == NOTHING).then(|| parse(&text).into_iter().filter(|u| !OWN.contains(&u.id.as_str())).collect())
 }
 
 /// Lit le tableau de winget. Ses titres changent avec la langue, pas leur ordre : nom,
@@ -116,6 +131,8 @@ pub fn self_check() -> bool {
         && l[2] == Upgrade { name: "Un nom vraiment très long".into(), id: "Editeur.Identifiant…".into() }
         && parse("Aucun package installé ne correspond aux critères de saisie.").is_empty()
         && parse("").is_empty()
+        && l[0].safe()
+        && !Upgrade { name: String::new(), id: "MongoDB.Server".into() }.safe()
 }
 
 /// Ce que winget répond, tel quel. Pour l'essai sur un vrai Windows.
