@@ -48,12 +48,12 @@ const BOOK: &str = "allege.json";
 impl Book {
     fn load() -> Book {
         let mut b: Book = load_json(BOOK).unwrap_or_default();
-        // Un réglage protégé noté mais jamais accepté : rien à remettre, donc rien à écrire.
-        let held = |u: &Undo, f: &Feature| matches!(u, Undo::Value { machine, path, name, .. } if f.cuts.iter().any(|c| c.name == name && hive(*machine).open_subkey(path).is_ok_and(|k| k.get_value::<u32, _>(name).is_ok_and(|v| v == c.value))));
-        for f in FEATURES.iter().filter(|f| !f.page.is_empty()) {
-            if b.done.get(f.key).is_some_and(|l| !l.iter().any(|u| held(u, f))) {
-                b.done.remove(f.key);
-            }
+        // Les widgets ne sont plus proposés : Windows protège ce réglage. Ce qu'une ancienne
+        // version y a vraiment changé peut encore être remis ; un essai refusé, non, car le
+        // remettre serait une écriture de plus.
+        let held = |u: &Undo| matches!(u, Undo::Value { machine, path, name, .. } if hive(*machine).open_subkey(path).is_ok_and(|k| k.get_value::<u32, _>(name).is_ok_and(|v| v == 0)));
+        if b.done.get("widgets").is_some_and(|l| !l.iter().any(held)) {
+            b.done.remove("widgets");
         }
         b
     }
@@ -155,21 +155,14 @@ struct Cut {
 pub struct Feature {
     key: &'static str,
     pub title: &'static str,
+    /// Dit dans la fenêtre « Infos ».
     pub detail: &'static str,
-    /// Dit à la place de `detail` une fois la fonction coupée, si ça change quelque chose de visible.
-    pub after: &'static str,
     cuts: &'static [Cut],
     service: &'static str,
     programs: &'static [&'static str],
     /// Début du nom des entrées de démarrage qui vont avec.
     linked: &'static str,
-    /// Interrupteur de Windows que son propriétaire peut avoir coupé lui-même : zéro, coupé.
-    own: Option<(&'static str, &'static str)>,
-    /// Page des paramètres où le couper à la main, quand Windows refuse qu'une appli le fasse.
-    pub page: &'static str,
 }
-
-const ADVANCED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 
 const CONTENT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
 
@@ -182,34 +175,18 @@ const fn content(name: &'static str) -> Cut {
 
 pub const FEATURES: &[Feature] = &[
     Feature {
-        key: "widgets",
-        title: "Widgets",
-        detail: "Météo et actualités de la barre des tâches",
-        after: "",
-        cuts: &[policy(true, "SOFTWARE\\Policies\\Microsoft\\Dsh", "AllowNewsAndInterests", 0)],
-        service: "",
-        programs: &["Widgets.exe", "WidgetService.exe", "WidgetBoard.exe"],
-        linked: "",
-        own: Some((ADVANCED, "TaskbarDa")),
-        page: "ms-settings:taskbar",
-    },
-    Feature {
         key: "copilot",
         title: "Copilot au démarrage",
-        detail: "L'assistant de Microsoft s'ouvre tout seul",
-        after: "",
+        detail: "L'assistant de Microsoft s'ouvre tout seul avec Windows.",
         cuts: &[policy(false, "Software\\Policies\\Microsoft\\Windows\\WindowsCopilot", "TurnOffWindowsCopilot", 1)],
         service: "",
         programs: &["Copilot.exe", "mscopilot.exe"],
         linked: "Microsoft.Copilot_",
-        own: None,
-        page: "",
     },
     Feature {
         key: "edge",
         title: "Edge en arrière-plan",
-        detail: "Préchargé même si tu ne l'ouvres jamais",
-        after: "Coupé : Edge se dira « géré par une organisation », c'est normal",
+        detail: "Il se précharge même si tu ne l'ouvres jamais. Une fois coupé, Edge se dit « géré par une organisation » : c'est normal.",
         cuts: &[
             policy(true, "SOFTWARE\\Policies\\Microsoft\\Edge", "StartupBoostEnabled", 0),
             policy(true, "SOFTWARE\\Policies\\Microsoft\\Edge", "BackgroundModeEnabled", 0),
@@ -217,26 +194,20 @@ pub const FEATURES: &[Feature] = &[
         service: "",
         programs: &["msedge.exe"],
         linked: "MicrosoftEdgeAutoLaunch_",
-        own: None,
-        page: "",
     },
     Feature {
         key: "recherche",
         title: "Recherche web du menu Démarrer",
-        detail: "Chaque mot tapé est aussi cherché sur Internet",
-        after: "Coupée : le menu ne cherche plus que sur ton PC",
+        detail: "Chaque mot tapé est aussi cherché sur Internet. Une fois coupée, le menu ne cherche plus que sur ton PC.",
         cuts: &[policy(false, "Software\\Policies\\Microsoft\\Windows\\Explorer", "DisableSearchBoxSuggestions", 1)],
         service: "",
         programs: &["SearchHost.exe"],
         linked: "",
-        own: None,
-        page: "",
     },
     Feature {
         key: "pubs",
         title: "Pubs et applis suggérées",
-        detail: "Windows en installe parfois sans demander",
-        after: "",
+        detail: "Windows en installe parfois sans demander.",
         cuts: &[
             content("SilentInstalledAppsEnabled"),
             content("PreInstalledAppsEnabled"),
@@ -251,20 +222,15 @@ pub const FEATURES: &[Feature] = &[
         service: "",
         programs: &[],
         linked: "",
-        own: None,
-        page: "",
     },
     Feature {
         key: "telemetrie",
         title: "Envoi de statistiques à Microsoft",
-        detail: "Envoyées en fond, sans lien avec les mises à jour",
-        after: "",
+        detail: "Elles partent en fond, sans lien avec les mises à jour.",
         cuts: &[],
         service: "DiagTrack",
         programs: &[],
         linked: "",
-        own: None,
-        page: "",
     },
 ];
 
@@ -274,8 +240,7 @@ impl Feature {
     /// L'état réel, lu dans Windows : quelqu'un d'autre a pu le changer.
     fn on(&self) -> bool {
         let value = |c: &Cut| hive(c.machine).open_subkey(c.path).ok()?.get_value::<u32, _>(c.name).ok();
-        let by_hand = self.own.is_some_and(|(path, name)| hive(false).open_subkey(path).is_ok_and(|k| k.get_value::<u32, _>(name).is_ok_and(|v| v == 0)));
-        let cut = by_hand || self.cuts.iter().all(|c| value(c) == Some(c.value));
+        let cut = self.cuts.iter().all(|c| value(c) == Some(c.value));
         let service = self.service.is_empty() || win::service_start_type(self.service).is_none_or(|t| t == DISABLED);
         !(cut && service)
     }
@@ -283,12 +248,6 @@ impl Feature {
     /// Coupe ou rétablit. Vrai si Windows a accepté.
     pub fn set(&self, on: bool) -> bool {
         let mut b = Book::load();
-        // Un réglage que Windows protège : on n'essaie pas d'y écrire. Un antivirus peut
-        // prendre cet essai pour une attaque. Seul ce que l'appli y a déjà mis est repris.
-        if !self.page.is_empty() && !(on && b.done.contains_key(self.key)) {
-            log(&format!("windows allégé : {}, à changer dans la page de Windows", self.title));
-            return false;
-        }
         let ok = if on { self.restore(&mut b) } else { self.cut(&mut b) };
         log(&format!("windows allégé : {} {}{}", self.title, if on { "remis" } else { "coupé" }, if ok { "" } else { ", refusé en partie" }));
         ok
@@ -489,6 +448,24 @@ fn program(cmd: &str) -> String {
     low.find("--processstart").and_then(|i| file(&cmd[i + 14..])).or_else(|| file(cmd)).unwrap_or_default()
 }
 
+/// Comment Windows lance ce programme au démarrage : c'est ainsi qu'il s'ouvre sans fenêtre. Rien
+/// s'il n'y est pas, ou s'il passe par un autre programme.
+pub fn quiet_start(exe: &str) -> Option<String> {
+    [(false, RUN), (true, RUN), (true, RUN32)].into_iter().find_map(|(machine, run)| {
+        let k = hive(machine).open_subkey(run).ok()?;
+        k.enum_values().flatten().find_map(|(name, _)| arguments(&k.get_value::<String, _>(name).ok()?, exe))
+    })
+}
+
+fn arguments(cmd: &str, exe: &str) -> Option<String> {
+    let low = cmd.to_ascii_lowercase();
+    if low.contains("--processstart") || !program(cmd).eq_ignore_ascii_case(exe) {
+        return None;
+    }
+    let end = low.find(".exe")? + 4;
+    Some(cmd[end..].trim_start_matches('"').trim().to_string())
+}
+
 /// « SpotifyAB.SpotifyMusic_zpdnekdrzrea0 » devient « SpotifyMusic ».
 fn readable(name: &str) -> String {
     let base = name.split('_').next().unwrap_or(name);
@@ -561,6 +538,10 @@ fn startup_all() -> Vec<Startup> {
 }
 
 impl Startup {
+    /// Son programme est connu : sans mémoire, c'est donc qu'elle n'est pas ouverte.
+    pub fn known(&self) -> bool {
+        !self.exe.is_empty()
+    }
     /// « Tout couper » s'en charge-t-il ?
     pub fn cuttable(&self) -> bool {
         self.on && self.stays == Stays::No
@@ -642,7 +623,7 @@ pub fn read() -> State {
 /// Reste-t-il quelque chose que « Tout couper » peut couper ?
 pub fn left() -> bool {
     let s = read();
-    FEATURES.iter().zip(&s.features).any(|(f, on)| on.0 && f.page.is_empty()) || s.startup.iter().any(Startup::cuttable)
+    s.features.iter().any(|f| f.0) || s.startup.iter().any(Startup::cuttable)
 }
 
 /// Coupe tout ce qui peut l'être sans rien perdre. Renvoie le nombre de coupés, et le nom de
@@ -673,6 +654,9 @@ pub fn self_check() -> bool {
         && describe("OneDrive", "OneDrive.exe") == ("OneDrive".to_string(), Stays::Files)
         && describe("EPLTarget\\P0000", "EPSON Status Monitor.exe").1 == Stays::Device
         && describe("SunJavaUpdateSched", "jusched.exe") == ("Java".to_string(), Stays::Updates)
+        && arguments("\"C:\\Jeux\\GalaxyClient.exe\" /launchViaAutoStart", "galaxyclient.exe").as_deref() == Some("/launchViaAutoStart")
+        && arguments("C:\\we\\wallpaper64.exe", "wallpaper64.exe").as_deref() == Some("")
+        && arguments("\"C:\\d\\Update.exe\" --processStart Discord.exe", "Discord.exe").is_none()
         && readable("Contoso.SuperOutil_abc") == "SuperOutil"
         && readable("Mon Outil.lnk") == "Mon Outil"
         && kept("Riot Vanguard", "vgtray.exe")

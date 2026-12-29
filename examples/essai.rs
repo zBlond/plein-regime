@@ -147,6 +147,13 @@ fn main() {
         }
         return;
     }
+    if arg == "discret" {
+        // Rouvrir une appli comme après une partie : réduite, sans passer devant.
+        let cible = std::env::args().nth(2).unwrap_or_default();
+        println!("lancé {}", win::launch_quietly(&cible, &std::env::args().nth(3).unwrap_or_default()));
+        println!("au démarrage : {:?}", tidy::quiet_start("essaidemarrage.exe"));
+        return;
+    }
     if arg == "techniques" {
         for g in games::detect() {
             let f = upscale::look(&g);

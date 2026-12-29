@@ -12,7 +12,7 @@ use eframe::egui::*;
 use crate::apps;
 use crate::charts::*;
 use crate::config::{self, Accent, Config, CustomApp, Options, Profile};
-use crate::engine::{diagnose, gb, strictest, Advice, Engine, Fix, Outcome, Phase, Run, Summary, SPAN};
+use crate::engine::{diagnose, Closed, gb, strictest, Advice, Engine, Fix, Outcome, Phase, Run, Summary, SPAN};
 use crate::games::{self, Game, Store};
 use crate::drivers;
 use crate::health;
@@ -63,6 +63,8 @@ enum Modale {
     Partie(Box<Play>),
     /// Le jeu choisi, avec et sans boost, mesure par mesure.
     Comparer,
+    /// Explications d'un encadré : titre de la fenêtre, puis chaque élément et ce qu'il fait.
+    Infos(&'static str, Vec<(&'static str, &'static str)>),
     /// Ce que « Tout régler » va faire, avant de le faire.
     Reparer(health::Todo, Vec<bool>),
     /// Remettre les anciens pilotes de ces appareils.
@@ -247,11 +249,13 @@ pub struct Fenetre {
     menage: Option<tidy::State>,
     /// Onglet ouvert dans la fenêtre d'une partie.
     vue: Vue,
+    /// Applis fermées par le dernier boost, à rouvrir d'un clic.
+    fermees: Vec<Closed>,
+    /// Message de fin d'une partie trop courte pour avoir sa fenêtre : le bouton s'y met.
+    fermees_dit: String,
     /// Petit avis en haut à droite, et quand il est apparu.
     avis: Option<(Instant, &'static str)>,
     sante: Arc<Mutex<Sante>>,
-    /// Page de Windows ouverte : jusqu'à quand relire, et prochaine lecture.
-    guette: Option<(f64, f64)>,
     /// Techniques d'images trouvées dans le dossier de chaque jeu.
     techniques: Arc<Mutex<HashMap<String, Found>>>,
     /// Comment passer ce portable en mode rapide. Vide sur un PC fixe.
@@ -405,9 +409,10 @@ impl Fenetre {
             devant: false,
             menage: None,
             vue: Vue::Chiffres,
+            fermees: vec![],
+            fermees_dit: String::new(),
             avis: None,
             sante: Arc::default(),
-            guette: None,
             techniques: Default::default(),
             portable: laptop::tip(),
         };
@@ -506,7 +511,6 @@ impl Fenetre {
         }
         self.page = p;
         self.menu = None;
-        self.guette = None;
         self.page_a = ctx.input(|i| i.time);
     }
 
@@ -1162,9 +1166,9 @@ impl Fenetre {
         c.spacing_mut().item_spacing.y = 6.0;
         // Le texte garde la gauche, l'image reste dégagée à droite.
         c.set_max_width(int.width() * 0.62);
-        let (st_since, st_fps, suivie) = {
+        let (st_since, st_fps, suivie, ferme) = {
             let s = self.moteur.status.lock().unwrap();
-            (s.since, s.fps, s.quiet && s.id == g.id && s.since.is_some())
+            (s.since, s.fps, s.quiet && s.id == g.id && s.since.is_some(), s.leaving)
         };
         // Au repos, rien à signaler : le nom du jeu suffit.
         let etat = match phase {
@@ -1174,6 +1178,7 @@ impl Fenetre {
             Phase::Idle => None,
             Phase::Boosting => Some(("", mot("Préparation du PC…", "Getting the PC ready…"))),
             Phase::Waiting => Some(("", mot("Boost actif, en attente du jeu", "Boost on, waiting for the game"))),
+            Phase::Playing if ferme => Some(("", mot("Jeu fermé, fin du boost…", "Game closed, ending the boost…"))),
             Phase::Playing => Some(("", mot("Boost actif", "Boost on"))),
             Phase::Restoring => Some(("", mot("Remise en état…", "Restoring…"))),
         };
@@ -1262,10 +1267,10 @@ impl Fenetre {
             self.cfg.save();
         }
         let vue = self.cfg.watched.min(3);
-        let (pret, points, parts, mem, disque) = {
+        let (pret, points, parts, total) = {
             let l = self.moteur.live.lock().unwrap();
-            let points: Vec<(f32, [f32; 3])> = l.flow.iter().filter_map(|(t, v)| v[vue].map(|q| (t.elapsed().as_secs_f32(), [q.game, q.apps, q.other]))).collect();
-            (l.ready, points, l.flow.back().and_then(|f| f.1[vue]), l.sample.mem.clone(), l.sample.disk)
+            let points: Vec<_> = l.flow.iter().filter_map(|t| t.parts[vue].map(|q| (t.at.elapsed().as_secs_f32(), [q.game, q.apps, q.other], t.speed))).collect();
+            (l.ready, points, l.flow.back().and_then(|t| t.parts[vue]), l.sample.mem.total)
         };
         ui.add_space(6.0);
         let zone = ui.available_rect_before_wrap();
@@ -1277,16 +1282,6 @@ impl Fenetre {
             texte(&mut c, if pret { mot("Windows ne donne pas cette mesure.", "Windows does not give this reading.") } else { mot("Mesure en cours…", "Measuring…") }, corps(PETIT), discret());
             return;
         };
-        let dit = match vue {
-            0 => dire!("{} sur {}", "{} of {}", gb(mem.total.saturating_sub(mem.free)), gb(mem.total)),
-            1 => mot("du processeur", "of the processor").into(),
-            2 => mot("de la carte graphique", "of the graphics card").into(),
-            _ => {
-                let v = disque.map_or(0.0, |d| d.speed) / 1e6;
-                if langue::anglais() || v >= 10.0 { dire!("occupé, {v:.0} Mo/s", "busy, {v:.0} MB/s") } else { format!("occupé, {v:.1} Mo/s").replace('.', ",") }
-            }
-        };
-        texte(&mut c, &dit, corps(PETIT), discret());
         let cols = part_colors(charte(&ctx).accent);
         if vue < 3 {
             c.add_space(8.0);
@@ -1303,9 +1298,17 @@ impl Fenetre {
         // Du disque, Windows ne dit pas à qui : une seule courbe, sans la couleur du jeu.
         let teintes = if vue == 3 { [cols[1]; 3] } else { [cols[0], cols[1], cols[2]] };
         let graphe = Rect::from_min_max(pos2(zone.left() + COLONNE + 12.0, zone.top()), zone.max);
-        direct(ui, graphe, &points, SPAN.as_secs_f32(), teintes, |q| {
-            let p = |v: f32| format!("{:.0} %", v * 100.0);
-            if vue == 3 { p(q[2]) } else { dire!("Jeu {}, applis {}, reste {}", "Game {}, apps {}, rest {}", p(q[0]), p(q[1]), p(q[2])) }
+        direct(ui, graphe, &points, SPAN.as_secs_f32(), teintes, |q, debit| {
+            let part = |v: f32| {
+                let p = format!("{:.0} %", v * 100.0);
+                if vue == 0 { format!("{p} ({})", gb((v as f64 * total as f64) as u64)) } else { p }
+            };
+            if vue == 3 {
+                let v = debit / 1e6;
+                let v = if v >= 10.0 { format!("{v:.0}") } else { format!("{v:.1}") };
+                return dire!("Occupé à {}\n{} Mo/s", "{} busy\n{} MB/s", part(q[2]), if langue::anglais() { v } else { v.replace('.', ",") });
+            }
+            dire!("Total : {}\nJeu : {}\nApplis : {}\nReste : {}", "Total: {}\nGame: {}\nApps: {}\nRest: {}", part(q.iter().sum()), part(q[0]), part(q[1]), part(q[2]))
         });
     }
 
@@ -1762,9 +1765,9 @@ impl Fenetre {
         let avant = p.clone();
         if !detail {
             let dit = if p.options == Options::MAX && self.cfg.keep {
-                mot("Ferme les applis choisies à l'accueil, libère la mémoire, met les téléchargements en pause et coupe les effets de Windows. À la fin, tout revient, sauf les réglages que tu gardes.", "Closes the apps you picked on the home page, frees memory, pauses downloads and turns off Windows effects. At the end everything comes back, except the settings you keep.")
+                mot("Ferme les applis choisies à l'accueil, libère la mémoire, met les téléchargements en pause et coupe les effets de Windows. À la fin : réglages remis sauf ceux que tu gardes, applis à rouvrir d'un clic.", "Closes the apps you picked on the home page, frees memory, pauses downloads and turns off Windows effects. At the end: settings restored except the ones you keep, apps to reopen in one click.")
             } else if p.options == Options::MAX {
-                mot("Ferme les applis choisies à l'accueil, libère la mémoire, met les téléchargements en pause et coupe les effets de Windows. Tout revient à la fin.", "Closes the apps you picked on the home page, frees memory, pauses downloads and turns off Windows effects. Everything comes back at the end.")
+                mot("Ferme les applis choisies à l'accueil, libère la mémoire, met les téléchargements en pause et coupe les effets de Windows. À la fin : réglages remis, applis à rouvrir d'un clic.", "Closes the apps you picked on the home page, frees memory, pauses downloads and turns off Windows effects. At the end: settings restored, apps to reopen in one click.")
             } else {
                 mot("Comme Maximum, mais laisse tes applis, les services et les effets de Windows en place.", "Like Maximum, but leaves your apps, Windows services and effects in place.")
             };
@@ -1798,9 +1801,9 @@ impl Fenetre {
             // Hors des réglages Équilibré et Maximum : ce qui n'est pas envoyé serait perdu.
             (
                 &mut p.force_browsers,
-                Ligne { hors: !ferme, note: mot("Un texte non envoyé sera perdu", "Text you have not sent will be lost"), ..l(mot("Fermer les navigateurs d'office", "Force browsers to close"), mot("Même s'ils posent une question. Les onglets reviennent après la partie.", "Even if they ask a question. Tabs come back after the session.")) },
+                Ligne { hors: !ferme, note: mot("Un texte non envoyé sera perdu", "Text you have not sent will be lost"), ..l(mot("Fermer les navigateurs d'office", "Force browsers to close"), mot("Même s'ils posent une question. « Rouvrir mes applis », à la fin, ramène les onglets.", "Even if they ask a question. “Reopen my apps”, at the end, brings the tabs back.")) },
             ),
-            (&mut o.reopen, Ligne { hors: !ferme, ..l(mot("Rouvrir les applis à la fin", "Reopen apps at the end"), mot("Elles reviennent après la partie.", "They come back after the session.")) }),
+            (&mut o.reopen, Ligne { hors: !ferme, ..l(mot("Rouvrir les applis de fond", "Reopen background apps"), mot("Celles près de l'horloge, comme Wallpaper Engine, reviennent sans fenêtre. Celles qui avaient une fenêtre restent fermées : « Rouvrir mes applis », à la fin, les ramène.", "Those near the clock, like Wallpaper Engine, come back without a window. Those that had a window stay closed: “Reopen my apps”, at the end, brings them back.")) }),
         ]);
         // Ces deux-là ne font partie d'aucun réglage tout prêt : ils se choisissent toujours.
         if !detail {
@@ -1837,7 +1840,7 @@ impl Fenetre {
         let l = |titre, aide| Ligne { titre, aide, ..Default::default() };
         ui.columns(3, |c| {
             c.iter_mut().for_each(|ui| ui.spacing_mut().item_spacing.y = 4.0);
-            change |= interrupteur(&mut c[0], &mut self.cfg.auto_boost, l(mot("Booster dès qu'un jeu s'ouvre", "Boost as soon as a game opens"), mot("Même si tu le lances depuis Steam ou le bureau. Coupé, la partie compte « sans boost » à partir de 10 min.", "Even if you launch it from Steam or the desktop. When off, the session counts as “without boost” from 10 min on.")));
+            change |= interrupteur(&mut c[0], &mut self.cfg.auto_boost, l(mot("Booster dès qu'un jeu s'ouvre", "Boost as soon as a game opens"), mot("Même si tu le lances depuis Steam ou le bureau. Le boost s'arrête tout seul quand tu fermes le jeu. Coupé, la partie compte « sans boost » à partir de 10 min.", "Even if you launch it from Steam or the desktop. The boost stops on its own when you close the game. When off, the session counts as “without boost” from 10 min on.")));
             if interrupteur(&mut c[0], &mut self.cfg.autostart, l(mot("Démarrer avec Windows", "Start with Windows"), mot("L'appli s'ouvre sans se montrer, prête à booster.", "The app opens without showing up, ready to boost."))) {
                 if win::set_autostart(self.cfg.autostart) {
                     change = true;
@@ -1870,7 +1873,7 @@ impl Fenetre {
             }
         });
         let libre = self.moteur.shown_phase() == Phase::Idle;
-        let garde = Ligne { hors: !libre, ..l(mot("Garder les réglages après la partie", "Keep the settings after the session"), mot("Mode Jeu, capture vidéo coupée, carte graphique choisie et effets de Windows coupés restent en place, même appli fermée. Applis, services, notifications et alimentation reviennent toujours. Coupe cette option pour tout retrouver.", "Game Mode, video capture off, chosen graphics card and Windows effects off stay in place, even with the app closed. Apps, services, notifications and power always come back. Turn this off to get everything back.")) };
+        let garde = Ligne { hors: !libre, ..l(mot("Garder les réglages après la partie", "Keep the settings after the session"), mot("Mode Jeu, capture vidéo coupée, carte graphique choisie et effets de Windows coupés restent en place, même appli fermée. Services, notifications et alimentation reviennent toujours. Coupe cette option pour tout retrouver.", "Game Mode, video capture off, chosen graphics card and Windows effects off stay in place, even with the app closed. Services, notifications and power always come back. Turn this off to get everything back.")) };
         let garder = |ui: &mut Ui, s: &mut Self| {
             let clic = interrupteur(ui, &mut s.cfg.keep, garde);
             if clic {
@@ -2293,17 +2296,8 @@ impl Fenetre {
         }
         let ctx = ui.ctx().clone();
         let mut etat = self.menage.take().unwrap_or_else(tidy::read);
-        // Un réglage changé dans les paramètres de Windows se voit ici tout de suite : on relit
-        // au retour dans l'appli, et chaque seconde tant qu'une page de Windows est ouverte.
-        let t = ctx.input(|i| i.time);
-        let retour = ctx.input(|i| i.raw.events.iter().any(|e| matches!(e, Event::WindowFocused(true))));
-        if let Some((fin, prochaine)) = self.guette {
-            if t >= prochaine || retour {
-                etat = tidy::read().in_order_of(&etat);
-                self.guette = (t < fin).then_some((fin, t + 1.0));
-            }
-            ctx.request_repaint_after(Duration::from_secs(1));
-        } else if retour {
+        // Un réglage changé dans Windows se voit ici au retour dans l'appli.
+        if ctx.input(|i| i.raw.events.iter().any(|e| matches!(e, Event::WindowFocused(true)))) {
             etat = tidy::read().in_order_of(&etat);
         }
         let w = ui.available_width();
@@ -2320,26 +2314,22 @@ impl Fenetre {
         let vu = self.bloc(ui, Rect::from_min_size(z.min + vec2(0.0, h0 + GAP), vec2(w, h1)), |s, ui| change |= s.windows_haut(ui, &etat));
         retenir(&ctx, "alléger", vu);
         let h1 = dessus - GAP;
-        // La mémoire rendue, quand on la connaît : c'est ce qui aide à choisir.
-        let place = |on: bool, m: u64| if on && m > 5 << 20 { gb(m) } else { String::new() };
+        // Au survol, seulement ce que l'élément prend. Les explications sont dans « Infos ».
+        let poids = |m: u64| if m > 0 { dire!("{} de mémoire", "{} of memory", gb(m)) } else { String::new() };
+        let infos = |ui: &mut Ui, titre: &str| entete(ui, titre, |b| bouton(b, "", mot("Infos", "Info"), Genre::Verre, TITRE_H, true).clicked());
         let (mut un, mut deux) = (0.0, 0.0);
         self.bloc(ui, Rect::from_min_size(z.min + vec2(0.0, h1 + GAP), vec2(a, h2)), |s, ui| {
-            titre_carte(ui, mot("Fonctions de Windows", "Windows features"));
+            let titre = mot("Fonctions de Windows", "Windows features");
+            if infos(ui, titre) {
+                s.ouvrir(&ctx, Modale::Infos(titre, FEATURES.iter().map(|f| (fixe(f.title), fixe(f.detail))).collect()));
+            }
             un = defiler(ui, "fonctions", |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for (f, (on, mem)) in FEATURES.iter().zip(&etat.features) {
                     let mut v = *on;
-                    let l = Ligne { titre: fixe(f.title), aide: fixe(f.detail), note: if *on { "" } else { fixe(f.after) }, valeur: &place(*on, *mem), hors: false };
-                    if interrupteur(ui, &mut v, l) {
+                    if interrupteur(ui, &mut v, Ligne { titre: fixe(f.title), aide: &poids(*mem), ..Default::default() }) {
                         if !f.set(v) {
-                            s.message = Some(if f.page.is_empty() {
-                                mot("Windows a refusé ce changement.", "Windows refused this change.").into()
-                            } else {
-                                win::launch(f.page, "");
-                                s.guette = Some((t + 180.0, t + 1.0));
-                                let nom = fixe(f.title);
-                                dire!("Windows protège ce réglage : change « {nom} » toi-même dans la page qui s'ouvre.", "Windows protects this setting: change “{nom}” yourself on the page that opens.")
-                            });
+                            s.message = Some(mot("Windows a refusé ce changement.", "Windows refused this change.").into());
                         }
                         change = true;
                     }
@@ -2348,8 +2338,15 @@ impl Fenetre {
                 texte(ui, mot("Jamais coupés : antivirus, pare-feu et mises à jour.", "Never turned off: antivirus, firewall and updates."), corps(PETIT), discret());
             });
         });
-        self.bloc(ui, Rect::from_min_size(z.min + vec2(a + GAP, h1 + GAP), vec2(w - a - GAP, h2)), |_, ui| {
-            titre_carte(ui, mot("Applis au démarrage", "Startup apps"));
+        self.bloc(ui, Rect::from_min_size(z.min + vec2(a + GAP, h1 + GAP), vec2(w - a - GAP, h2)), |s, ui| {
+            let titre = mot("Applis au démarrage", "Startup apps");
+            if infos(ui, titre) {
+                s.ouvrir(&ctx, Modale::Infos(titre, vec![
+                    (mot("Une appli coupée", "An app turned off"), mot("Elle ne s'ouvre plus avec Windows, mais elle s'ouvre toujours quand tu cliques dessus.", "It no longer opens with Windows, but it still opens when you click it.")),
+                    (mot("Tout couper", "Turn all off"), mot("Coupe toutes les applis, sauf celles qui sauvegardent tes fichiers, font marcher un appareil, protègent ta connexion ou gardent un programme à jour. La raison est écrite sous leur nom.", "Turns off every app, except those that back up your files, run a device, protect your connection or keep a program up to date. The reason is written under their name.")),
+                    (mot("La mémoire prise", "Memory used"), mot("Passe le curseur sur une appli pour la voir.", "Move the cursor over an app to see it.")),
+                ]));
+            }
             deux = defiler(ui, "démarrage", |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 if etat.startup.is_empty() {
@@ -2359,7 +2356,8 @@ impl Fenetre {
                     let mut v = a.on;
                     // Pourquoi « Tout couper » la laisse : ce qu'on perdrait.
                     let note = if a.on { a.stays.why() } else { "" };
-                    let l = Ligne { titre: fixe(&a.label), aide: mot("Coupée, elle s'ouvre toujours quand tu cliques dessus.", "Turned off, it still opens when you click it."), note, valeur: &place(a.on, a.memory), hors: false };
+                    let aide = if a.memory == 0 && a.known() { mot("Pas ouverte en ce moment", "Not open right now").into() } else { poids(a.memory) };
+                    let l = Ligne { titre: fixe(&a.label), aide: &aide, note, ..Default::default() };
                     ui.push_id(&a.label, |ui| {
                         if interrupteur(ui, &mut v, l) {
                             a.set(v);
@@ -2380,7 +2378,7 @@ impl Fenetre {
             let l = self.moteur.live.lock().unwrap();
             (l.sample.parts_mem.other, l.sample.mem.total)
         };
-        let n = FEATURES.iter().zip(&e.features).filter(|(f, on)| on.0 && f.page.is_empty()).count() + e.startup.iter().filter(|a| a.cuttable()).count();
+        let n = e.features.iter().filter(|f| f.0).count() + e.startup.iter().filter(|a| a.cuttable()).count();
         let restent = e.startup.iter().filter(|a| a.on && !a.cuttable()).count();
         let mut change = false;
         entete(ui, mot("Alléger Windows", "Lighten Windows"), |b| {
@@ -2392,7 +2390,7 @@ impl Fenetre {
                     1 => mot("Un élément coupé. Redémarre le PC pour récupérer la mémoire.", "One item turned off. Restart the PC to get the memory back.").into(),
                     n => dire!("{n} éléments coupés. Redémarre le PC pour récupérer la mémoire.", "{n} items turned off. Restart the PC to get the memory back."),
                 };
-                let refus = if non.is_empty() { String::new() } else { dire!("À couper dans Windows : {}, clique sur l'interrupteur.", "To turn off in Windows: {}, click the switch.", non.join(", ")) };
+                let refus = if non.is_empty() { String::new() } else { dire!("Windows a refusé : {}.", "Windows refused: {}.", non.join(", ")) };
                 self.message = Some(format!("{fait} {refus}").trim().to_string());
                 change = true;
             }
@@ -2699,6 +2697,7 @@ impl Fenetre {
             Modale::Place(_) => vec2(560.0, hauteur(ctx, "place", 290.0)),
             Modale::Bilan(_) | Modale::Partie(_) => vec2(720.0, 560.0_f32.min(ecran.height() - 40.0)),
             Modale::Comparer => vec2(680.0, hauteur(ctx, "comparer", 486.0)),
+            Modale::Infos(..) => vec2(560.0, hauteur(ctx, "infos", 380.0).min(ecran.height() - 40.0)),
             Modale::Pilotes(_) => vec2(520.0, hauteur(ctx, "pilotes", 200.0)),
             Modale::Reparer(..) => vec2(560.0, hauteur(ctx, "réparer", 300.0)),
         };
@@ -2727,6 +2726,7 @@ impl Fenetre {
                 Modale::Partie(p) => fermer |= self.partie(ui, p, None, dt),
                 Modale::Comparer => fermer |= self.comparer(ui, g),
                 Modale::Reparer(t, on) => fermer |= self.reparer(ui, t, on),
+                Modale::Infos(titre, l) => fermer |= explications(ui, titre, l),
                 Modale::Pilotes(l) => fermer |= self.remettre_pilotes(ui, l),
             });
         });
@@ -2754,7 +2754,7 @@ impl Fenetre {
             Cause::Memory if !l.browser.is_empty() && !self.cfg.profile(&g.id).force_browsers => {
                 if bouton(&mut d, "", &dire!("Fermer {} d'office", "Force {} to close", l.browser), Genre::Plein, 36.0, true).clicked() {
                     self.regler(|p| p.force_browsers = true);
-                    self.message = Some(dire!("Au prochain boost, {} se fermera sans question. Ses onglets reviendront ; un texte en cours d'écriture peut être perdu.", "At the next boost, {} will close without asking. Its tabs will come back; text you are typing may be lost.", l.browser));
+                    self.message = Some(dire!("Au prochain boost, {} se fermera sans question. « Rouvrir mes applis », à la fin, ramènera ses onglets ; un texte en cours d'écriture peut être perdu.", "At the next boost, {} will close without asking. “Reopen my apps”, at the end, will bring its tabs back; text you are typing may be lost.", l.browser));
                     fermer = true;
                 }
             }
@@ -2857,7 +2857,20 @@ impl Fenetre {
             }
         }
         let mut d = ui.new_child(UiBuilder::new().max_rect(bas).layout(Layout::right_to_left(Align::Center)));
-        bouton(&mut d, "", mot("Fermer", "Close"), Genre::Verre, 36.0, true).clicked()
+        d.spacing_mut().item_spacing.x = 10.0;
+        let fermer = bouton(&mut d, "", mot("Fermer", "Close"), Genre::Verre, 36.0, true).clicked();
+        if fin.is_some() && !self.fermees.is_empty() {
+            let noms: Vec<&str> = self.fermees.iter().map(|c| c.label.as_str()).collect();
+            if bulle(bouton(&mut d, "", mot("Rouvrir mes applis", "Reopen my apps"), Genre::Verre, 36.0, true), &noms.join(", ")).clicked() {
+                self.rouvrir();
+            }
+        }
+        fermer
+    }
+
+    fn rouvrir(&mut self) {
+        let l = std::mem::take(&mut self.fermees);
+        std::thread::spawn(move || l.iter().for_each(Closed::reopen));
     }
 
     /// Avec et sans boost, mesure par mesure. Un écart qui tient du hasard est dit comme tel.
@@ -3313,6 +3326,22 @@ fn bloc_frein(ui: &mut Ui, l: &Limit) {
 
 type Conseil = (&'static str, &'static str);
 const LIGNE_ASTUCE: f32 = 36.0;
+
+/// Ce que fait chaque élément d'un encadré : son nom, puis une phrase.
+fn explications(ui: &mut Ui, titre: &str, liste: &[(&str, &str)]) -> bool {
+    let haut = ui.cursor().top();
+    ui.label(RichText::new(titre).font(gras(MOYEN)).color(BLANC));
+    for (nom, dit) in liste {
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        texte(ui, nom, moyen(TEXTE), BLANC);
+        texte(ui, dit, corps(TEXTE), discret());
+    }
+    ui.add_space(16.0);
+    let fermer = ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |d| bouton(d, "", mot("Fermer", "Close"), Genre::Verre, 36.0, true).clicked()).inner;
+    retenir(ui.ctx(), "infos", ui.cursor().top() - haut + 40.0);
+    fermer
+}
 
 /// Un réglage par ligne : son nom à gauche, la valeur à choisir à droite.
 fn astuces(ui: &mut Ui, g: &Game, liste: &[Conseil], images: Option<&[(&'static str, String)]>) -> bool {
@@ -3811,6 +3840,7 @@ impl eframe::App for Fenetre {
                 self.conseils = diagnose();
                 let fin = self.moteur.status.lock().unwrap().ending.take();
                 if let Some(b) = fin {
+                    self.fermees = b.closed.clone();
                     if b.quiet {
                         self.message = Some(b.message);
                     } else if b.played {
@@ -3818,7 +3848,8 @@ impl eframe::App for Fenetre {
                         // Le bouton de la barre des tâches clignote, sans rien imposer.
                         ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
                     } else {
-                        self.message = Some(b.message);
+                        self.message = Some(b.message.clone());
+                        self.fermees_dit = b.message;
                     }
                 }
             }
@@ -3898,7 +3929,13 @@ impl eframe::App for Fenetre {
             if let Some(m) = self.message.clone() {
                 Frame::new().inner_margin(Margin { left: 24, right: 24, top: 0, bottom: 0 }).show(ui, |ui| {
                     let retrait = self.retire.as_ref().is_some_and(|r| r.0 == m) && self.moteur.phase() == Phase::Idle;
-                    match Self::bande(ui, ico::CHECK, &m, if retrait { mot("Annuler", "Undo") } else { "" }, "OK") {
+                    let rouvre = !retrait && !self.fermees.is_empty() && self.fermees_dit == m;
+                    let action = if retrait { mot("Annuler", "Undo") } else if rouvre { mot("Rouvrir mes applis", "Reopen my apps") } else { "" };
+                    match Self::bande(ui, ico::CHECK, &m, action, "OK") {
+                        (true, _) if rouvre => {
+                            self.rouvrir();
+                            self.message = None;
+                        }
                         (true, _) => self.annuler_retrait(),
                         (_, true) => self.message = None,
                         _ => {}

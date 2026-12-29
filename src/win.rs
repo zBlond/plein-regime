@@ -1210,6 +1210,15 @@ fn explorer() -> String {
 
 /// Lance un programme ou un lien (steam://…) avec les droits normaux.
 pub fn launch(target: &str, args: &str) -> bool {
+    start(target, args, false)
+}
+
+/// Le même, réduit et sans passer devant : pour une appli qui vit près de l'horloge.
+pub fn launch_quietly(target: &str, args: &str) -> bool {
+    start(target, args, true)
+}
+
+fn start(target: &str, args: &str, quiet: bool) -> bool {
     let is_link = target.contains("://") || target.starts_with("ms-settings:") || target.to_lowercase().ends_with(".lnk") || target.starts_with(STORE);
     let (exe, cmd) = if is_link {
         let e = explorer();
@@ -1222,6 +1231,10 @@ pub fn launch(target: &str, args: &str) -> bool {
     unsafe {
         let mut si: STARTUPINFOW = zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
+        if quiet {
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_SHOWMINNOACTIVE as u16;
+        }
         let mut pi: PROCESS_INFORMATION = zeroed();
         let (wexe, mut wcmd, wdir) = (wide(&exe), wide(&cmd), wide(&dir));
         if let Some(t) = desktop_token() {
@@ -1235,7 +1248,7 @@ pub fn launch(target: &str, args: &str) -> bool {
             }
             // Le programme exige lui-même les droits d'administrateur : on les lui laisse.
             if GetLastError() == ERROR_ELEVATION_REQUIRED {
-                return shell_open(target, args, &dir);
+                return shell_open(target, args, &dir, quiet);
             }
         }
         // Repli : l'explorateur ouvre la cible avec les droits normaux.
@@ -1248,18 +1261,18 @@ pub fn launch(target: &str, args: &str) -> bool {
                 return true;
             }
         }
-        shell_open(target, args, &dir)
+        shell_open(target, args, &dir, quiet)
     }
 }
 
-unsafe fn shell_open(target: &str, args: &str, dir: &str) -> bool {
+unsafe fn shell_open(target: &str, args: &str, dir: &str, quiet: bool) -> bool {
     let r = ShellExecuteW(
         null_mut(),
         wide("open").as_ptr(),
         wide(target).as_ptr(),
         wide(args).as_ptr(),
         wide(dir).as_ptr(),
-        SW_SHOWNORMAL,
+        if quiet { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL },
     );
     r as isize > 32
 }

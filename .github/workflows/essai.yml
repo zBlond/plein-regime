@@ -56,3 +56,18 @@ jobs:
           echo "::notice title=$t::$(echo "$r" | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0}')"
           F
       - run: bash dire.sh calculs ./essai.exe calculs
+      - name: Appli rouverte en fond
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Add-Type -Name U -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h); [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();'
+          New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Essai -Value '"C:\Essai dossier\essaidemarrage.exe" -silencieux' -Force | Out-Null
+          $r = @()
+          foreach ($c in @(@('C:\Windows\System32\charmap.exe',''), @('C:\Windows\regedit.exe','-m'), @('C:\Windows\System32\msinfo32.exe',''))) {
+            $o = (./essai.exe discret $c[0] $c[1]) -join ' | '
+            Start-Sleep 5
+            $p = Get-Process ([IO.Path]::GetFileNameWithoutExtension($c[0])) -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($p) { $p.Refresh(); $r += "$($c[0]) : $o ; fenêtre $($p.MainWindowHandle) réduite $([W.U]::IsIconic($p.MainWindowHandle)) devant $([W.U]::GetForegroundWindow() -eq $p.MainWindowHandle)" } else { $r += "$($c[0]) : $o ; pas ouvert" }
+          }
+          echo "::notice title=discret::$($r -join '%0A')"
+          exit 0

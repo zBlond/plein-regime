@@ -120,8 +120,9 @@ pub fn courbe(ui: &mut Ui, r: Rect, v: &[(f32, f32)], duree_vue: f32, col: Color
 }
 
 /// Une mesure en direct, de 0 à 100 %, qui avance de droite à gauche : le jeu en bas, les applis
-/// par-dessus, puis le reste. Chaque point est (il y a combien de secondes, les trois parts).
-pub fn direct(ui: &mut Ui, r: Rect, v: &[(f32, [f32; 3])], duree_vue: f32, cols: [Color32; 3], lire: impl Fn([f32; 3]) -> String) {
+/// par-dessus, puis le reste. Chaque point est (il y a combien de secondes, les trois parts,
+/// débit). `lire` : ce que dit la bulle, sous le curseur.
+pub fn direct(ui: &mut Ui, r: Rect, v: &[(f32, [f32; 3], f64)], duree_vue: f32, cols: [Color32; 3], lire: impl Fn([f32; 3], f64) -> String) {
     const ECHELLE: f32 = 42.0;
     let r = Rect::from_min_max(pos2(r.left() + ECHELLE, r.top() + 6.0), pos2(r.right() - 4.0, r.bottom() - 20.0));
     let p = ui.painter().clone();
@@ -149,7 +150,7 @@ pub fn direct(ui: &mut Ui, r: Rect, v: &[(f32, [f32; 3])], duree_vue: f32, cols:
             continue;
         }
         let mut m = Mesh::default();
-        for (age, q) in v {
+        for (age, q, _) in v {
             m.colored_vertex(pos2(x(*age), y(haut(q, k + 1))), cols[k].gamma_multiply(0.42));
             m.colored_vertex(pos2(x(*age), y(haut(q, k))), cols[k].gamma_multiply(0.24));
         }
@@ -159,16 +160,16 @@ pub fn direct(ui: &mut Ui, r: Rect, v: &[(f32, [f32; 3])], duree_vue: f32, cols:
             m.add_triangle(b + 1, b + 2, b + 3);
         }
         p.add(m);
-        p.add(Shape::line(v.iter().map(|(age, q)| pos2(x(*age), y(haut(q, k + 1)))).collect(), Stroke::new(2.0_f32, cols[k])));
+        p.add(Shape::line(v.iter().map(|(age, q, _)| pos2(x(*age), y(haut(q, k + 1)))).collect(), Stroke::new(2.0_f32, cols[k])));
     }
     // Lecture au survol : les trois parts au même moment.
     let resp = ui.interact(r, ui.id().with("direct"), Sense::hover());
     let Some(h) = resp.hover_pos() else { return };
-    let Some((age, q)) = v.iter().min_by(|a, b| (x(a.0) - h.x).abs().total_cmp(&(x(b.0) - h.x).abs())) else { return };
+    let Some((age, q, debit)) = v.iter().min_by(|a, b| (x(a.0) - h.x).abs().total_cmp(&(x(b.0) - h.x).abs())) else { return };
     p.vline(x(*age), r.y_range(), Stroke::new(1.0_f32, blanc(90)));
     p.circle_filled(pos2(x(*age), y(haut(q, 3))), 4.0, BLANC);
     let ago = (age - zero).round();
-    resp.on_hover_text_at_pointer(RichText::new(dire!("{}, il y a {ago:.0} s", "{}, {ago:.0} s ago", lire(*q))).font(moyen(PETIT)));
+    resp.on_hover_text_at_pointer(RichText::new(dire!("{}\nIl y a {ago:.0} s", "{}\n{ago:.0} s ago", lire(*q, *debit))).font(moyen(PETIT)));
 }
 
 /// Nombre qui glisse vers sa nouvelle valeur au lieu de sauter.

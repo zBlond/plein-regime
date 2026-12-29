@@ -789,8 +789,6 @@ pub struct Ligne<'a> {
     pub aide: &'a str,
     /// Sous le titre : ce qu'il faut savoir avant de cliquer.
     pub note: &'a str,
-    /// Valeur, à droite.
-    pub valeur: &'a str,
     /// Grisée : ne peut pas servir ici. `note` dit pourquoi.
     pub hors: bool,
 }
@@ -816,8 +814,7 @@ pub fn interrupteur(ui: &mut Ui, on: &mut bool, l: Ligne) -> bool {
         pilule(p, bille(b).shrink(1.0), blanc(96));
     }
     let x = piste.right() + 14.0;
-    let v = p.text(rect.right_center(), Align2::RIGHT_CENTER, l.valeur, corps(PETIT), discret());
-    let large = if l.valeur.is_empty() { rect.right() } else { v.left() - 12.0 } - x;
+    let large = rect.right() - x;
     let ligne = |s: &str, f: FontId, dy: f32, c: Color32| {
         let mut job = text::LayoutJob::simple_singleline(s.into(), f, c);
         job.wrap = text::TextWrapping::truncate_at_width(large);
@@ -830,7 +827,12 @@ pub fn interrupteur(ui: &mut Ui, on: &mut bool, l: Ligne) -> bool {
     }
     focus(ui, &r, 11);
     r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, actif, vu, l.titre));
-    let clic = bulle(main_sur(r, actif), l.aide).clicked() && actif;
+    let mut r = main_sur(r, actif);
+    if !l.aide.is_empty() {
+        // Près du curseur : sous la ligne, la bulle cacherait l'interrupteur suivant.
+        r = r.on_hover_text_at_pointer(RichText::new(l.aide).font(moyen(PETIT)));
+    }
+    let clic = r.clicked() && actif;
     if clic {
         *on = !*on;
         sound::play(Sound::Toggle);
