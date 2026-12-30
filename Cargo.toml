@@ -1,6 +1,6 @@
 [package]
 name = "plein-regime"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
 description = "Optimise le PC pendant une partie, puis remet tout comme avant."
 license = "GPL-3.0-or-later"

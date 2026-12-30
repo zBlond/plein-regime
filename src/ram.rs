@@ -115,7 +115,7 @@ fn advise(s: Option<&Slots>) -> String {
         (k, false) => format!(" ({k})"),
     };
     if s.free > 0 {
-        dire!("Le vrai remède : une barrette de 8 Go de plus{sort}. Windows voit un emplacement libre.", "The real cure: one more 8 GB stick{sort}. Windows sees a free slot.")
+        dire!("Le vrai remède : 8 Go de plus{sort}. Un emplacement est libre.", "The real cure: 8 GB more{sort}. One slot is free.")
     } else if s.soldered {
         mot("Ta mémoire est soudée : elle ne peut pas être agrandie.", "Your memory is soldered: it cannot be upgraded.").into()
     } else {
@@ -156,7 +156,7 @@ pub fn self_check() -> bool {
     let two = table(&[stick(1, 4096, 0x0D, 0x1A), stick(2, 4096, 0x0D, 0x1A)]);
     let glued = table(&[stick(1, 4096, 0x0B, 0x1E), stick(2, 4096, 0x0B, 0x1E)]);
     one == Slots { sticks: vec![8192], kind: "DDR4", speed: 3200, free: 1, small: true, soldered: false }
-        && advise(Some(&one)) == "Le vrai remède : une barrette de 8 Go de plus (DDR4, format portable). Windows voit un emplacement libre."
+        && advise(Some(&one)) == "Le vrai remède : 8 Go de plus (DDR4, format portable). Un emplacement est libre."
         && two.free == 0
         && advise(Some(&two)) == "Le vrai remède : passer à 16 Go en changeant les barrettes (DDR4, format portable)."
         && glued.soldered

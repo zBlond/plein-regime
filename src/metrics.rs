@@ -14,6 +14,9 @@ use crate::apps::{self, App, Running};
 use crate::nvml::{Nvml, Reading};
 use crate::win::{self, wide, CpuMeter, Mem};
 
+/// À partir de là, une carte graphique ralentit souvent d'elle-même pour refroidir.
+pub const TOO_HOT: f32 = 87.0;
+
 /// Parts entre 0 et 1. Ce qui manque pour faire 1 est libre.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Parts {

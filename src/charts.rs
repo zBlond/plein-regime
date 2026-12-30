@@ -83,40 +83,65 @@ pub fn courbe(ui: &mut Ui, r: Rect, v: &[(f32, f32)], duree_vue: f32, col: Color
     let pas = r.width() / duree_vue;
     // Le dernier point reste collé à droite entre deux mesures.
     let zero = v.last().map_or(0.0, |x| x.0);
-    let pts: Vec<Pos2> = v
-        .iter()
-        .map(|(age, x)| pos2(r.right() - (age - zero) * pas, r.bottom() - x.clamp(0.0, 1.0) * r.height()))
-        .filter(|q| q.x >= r.left())
-        .collect();
-    if pts.len() < 2 {
-        return;
+    let place = |(age, x): &(f32, f32)| pos2(r.right() - (age - zero) * pas, r.bottom() - x.clamp(0.0, 1.0) * r.height());
+    let v: Vec<(f32, f32)> = v.iter().copied().filter(|q| place(q).x >= r.left()).collect();
+    let ages: Vec<f32> = v.iter().map(|q| q.0).collect();
+    let Some(fin) = v.last().map(place).filter(|_| v.len() > 1) else { return };
+    for pts in suites(&ages).into_iter().filter(|s| s.len() > 1).map(|s| v[s].iter().map(place).collect::<Vec<Pos2>>()) {
+        let mut m = Mesh::default();
+        for q in &pts {
+            // Dégradé vertical : dense sous la ligne, transparent en bas.
+            let a = (r.bottom() - q.y) / r.height();
+            m.colored_vertex(*q, col.gamma_multiply(0.10 + 0.32 * a));
+            m.colored_vertex(pos2(q.x, r.bottom()), col.gamma_multiply(0.02));
+        }
+        for i in 0..pts.len() as u32 - 1 {
+            let b = i * 2;
+            m.add_triangle(b, b + 1, b + 2);
+            m.add_triangle(b + 1, b + 2, b + 3);
+        }
+        p.add(m);
+        p.add(Shape::line(pts, Stroke::new(2.0_f32, col)));
     }
-    let mut m = Mesh::default();
-    for q in &pts {
-        // Dégradé vertical : dense sous la ligne, transparent en bas.
-        let a = (r.bottom() - q.y) / r.height();
-        m.colored_vertex(*q, col.gamma_multiply(0.10 + 0.32 * a));
-        m.colored_vertex(pos2(q.x, r.bottom()), col.gamma_multiply(0.02));
-    }
-    for i in 0..pts.len() as u32 - 1 {
-        let b = i * 2;
-        m.add_triangle(b, b + 1, b + 2);
-        m.add_triangle(b + 1, b + 2, b + 3);
-    }
-    p.add(m);
-    let fin = *pts.last().unwrap();
+    p.circle_filled(fin, 3.5, col);
     // Lecture au survol.
     let resp = ui.interact(r, ui.id().with(("courbe", r.top() as i32)), Sense::hover());
-    let sous = resp.hover_pos().and_then(|h| pts.iter().min_by(|a, b| (a.x - h.x).abs().total_cmp(&(b.x - h.x).abs())).copied());
-    p.add(Shape::line(pts, Stroke::new(2.0_f32, col)));
-    p.circle_filled(fin, 3.5, col);
-    if let Some(q) = sous {
-        p.vline(q.x, r.y_range(), Stroke::new(1.0_f32, blanc(90)));
-        p.circle_filled(q, 4.0, BLANC);
-        let val = (r.bottom() - q.y) / r.height() * 100.0;
-        let ago = ((r.right() - q.x) / pas).round();
-        resp.on_hover_text_at_pointer(RichText::new(dire!("{val:.0} °C, il y a {ago:.0} s", "{val:.0} °C, {ago:.0} s ago")).font(moyen(PETIT)));
+    let Some(h) = resp.hover_pos() else { return };
+    let Some(q) = lue(&ages, zero + (r.right() - h.x) / pas).map(|i| v[i]) else { return muet(&p, r, h.x, resp) };
+    let (ou, ago) = (place(&q), (q.0 - zero).round());
+    p.vline(ou.x, r.y_range(), Stroke::new(1.0_f32, blanc(90)));
+    p.circle_filled(ou, 4.0, BLANC);
+    resp.on_hover_text_at_pointer(RichText::new(dire!("{:.0} °C, il y a {ago:.0} s", "{:.0} °C, {ago:.0} s ago", q.1 * 100.0)).font(moyen(PETIT)));
+}
+
+/// Au-delà de ce silence, en secondes, l'appli ne mesurait pas : elle était réduite.
+const TROU: f32 = 8.0;
+
+/// Suites de mesures sans trou. `ages` : du plus vieux au plus récent.
+fn suites(ages: &[f32]) -> Vec<std::ops::Range<usize>> {
+    let mut out = vec![];
+    let mut debut = 0;
+    for i in 1..=ages.len() {
+        if i == ages.len() || ages[i - 1] - ages[i] > TROU {
+            out.push(debut..i);
+            debut = i;
+        }
     }
+    out
+}
+
+/// Mesure à lire pour un moment donné. Rien s'il tombe dans un trou.
+fn lue(ages: &[f32], age: f32) -> Option<usize> {
+    let i = (0..ages.len()).min_by(|a, b| (ages[*a] - age).abs().total_cmp(&(ages[*b] - age).abs()))?;
+    ((ages[i] - age).abs() <= TROU / 2.0).then_some(i)
+}
+
+/// Essai : le trait de lecture ne se colle plus au bord d'un trou.
+pub fn hole_check() -> bool {
+    // Mesuré il y a 90 à 70 s, puis depuis 20 s seulement.
+    let ages: Vec<f32> = (70..=90).rev().chain((0..=20).rev()).map(|a| a as f32).collect();
+    suites(&ages) == [0..21, 21..42] && suites(&[]).is_empty() && suites(&[3.0]) == [0..1]
+        && lue(&ages, 45.0).is_none() && lue(&ages, 75.2) == Some(15) && lue(&ages, 0.0) == Some(41) && lue(&ages, 119.0).is_none()
 }
 
 /// Une mesure en direct, de 0 à 100 %, qui avance de droite à gauche : le jeu en bas, les applis
@@ -143,38 +168,125 @@ pub fn direct(ui: &mut Ui, r: Rect, v: &[(f32, [f32; 3], f64)], duree_vue: f32, 
     if v.len() < 2 {
         return;
     }
+    let ages: Vec<f32> = v.iter().map(|q| q.0).collect();
     // Chaque part est posée sur celles d'avant.
     let haut = |q: &[f32; 3], k: usize| q[..k].iter().sum::<f32>();
     for k in 0..3 {
         if v.iter().all(|q| q.1[k] < 0.002) {
             continue;
         }
-        let mut m = Mesh::default();
-        for (age, q, _) in v {
-            m.colored_vertex(pos2(x(*age), y(haut(q, k + 1))), cols[k].gamma_multiply(0.42));
-            m.colored_vertex(pos2(x(*age), y(haut(q, k))), cols[k].gamma_multiply(0.24));
+        for v in suites(&ages).into_iter().filter(|s| s.len() > 1).map(|s| &v[s]) {
+            let mut m = Mesh::default();
+            for (age, q, _) in v {
+                m.colored_vertex(pos2(x(*age), y(haut(q, k + 1))), cols[k].gamma_multiply(0.42));
+                m.colored_vertex(pos2(x(*age), y(haut(q, k))), cols[k].gamma_multiply(0.24));
+            }
+            for i in 0..v.len() as u32 - 1 {
+                let b = i * 2;
+                m.add_triangle(b, b + 1, b + 2);
+                m.add_triangle(b + 1, b + 2, b + 3);
+            }
+            p.add(m);
+            p.add(Shape::line(v.iter().map(|(age, q, _)| pos2(x(*age), y(haut(q, k + 1)))).collect(), Stroke::new(2.0_f32, cols[k])));
         }
-        for i in 0..v.len() as u32 - 1 {
-            let b = i * 2;
-            m.add_triangle(b, b + 1, b + 2);
-            m.add_triangle(b + 1, b + 2, b + 3);
-        }
-        p.add(m);
-        p.add(Shape::line(v.iter().map(|(age, q, _)| pos2(x(*age), y(haut(q, k + 1)))).collect(), Stroke::new(2.0_f32, cols[k])));
     }
     // Lecture au survol : les trois parts au même moment.
     let resp = ui.interact(r, ui.id().with("direct"), Sense::hover());
     let Some(h) = resp.hover_pos() else { return };
-    let Some((age, q, debit)) = v.iter().min_by(|a, b| (x(a.0) - h.x).abs().total_cmp(&(x(b.0) - h.x).abs())) else { return };
+    let Some((age, q, debit)) = lue(&ages, zero + (r.right() - h.x) / pas).map(|i| &v[i]) else {
+        return muet(&p, r, h.x, resp);
+    };
     p.vline(x(*age), r.y_range(), Stroke::new(1.0_f32, blanc(90)));
     p.circle_filled(pos2(x(*age), y(haut(q, 3))), 4.0, BLANC);
     let ago = (age - zero).round();
     resp.on_hover_text_at_pointer(RichText::new(dire!("{}\nIl y a {ago:.0} s", "{}\n{ago:.0} s ago", lire(*q, *debit))).font(moyen(PETIT)));
 }
 
+/// Lecture là où l'appli ne mesurait pas : le trait suit quand même la souris.
+fn muet(p: &Painter, r: Rect, x: f32, resp: Response) {
+    p.vline(x, r.y_range(), Stroke::new(1.0_f32, blanc(44)));
+    resp.on_hover_text_at_pointer(RichText::new(mot("Pas de mesure", "No reading")).font(moyen(PETIT)));
+}
+
 /// Nombre qui glisse vers sa nouvelle valeur au lieu de sauter.
 pub fn compteur(ui: &Ui, id: impl std::hash::Hash, v: f32) -> f32 {
     ui.ctx().animate_value_with_time(ui.id().with(id), v, duree(ui.ctx(), 0.4))
+}
+
+/// Une mesure en deux colonnes : son nom, puis la hauteur (de 0 à 1) et le nombre de chacune.
+/// Sans valeur, il ne reste que l'emplacement.
+pub struct Paire<'a> {
+    pub nom: &'a str,
+    pub valeurs: [Option<(f32, String)>; 2],
+}
+
+/// Une colonne : la couleur s'éteint vers le bas, sous un bord vif. Le même dessin que la
+/// courbe en direct, sans relief.
+fn colonne(p: &Painter, r: Rect, col: Color32, dense: f32) {
+    const PAS: usize = 8;
+    let k = 9.0_f32.min(r.height()).min(r.width() / 2.0);
+    let couleur = |y: f32| col.gamma_multiply(dense * (1.0 - 0.86 * ((y - r.top()) / r.height().max(1.0)).clamp(0.0, 1.0)));
+    // Le haut arrondi, tranche par tranche, puis le reste d'un seul tenant.
+    let coin = |i: usize| {
+        let a = i as f32 / PAS as f32 * std::f32::consts::FRAC_PI_2;
+        (k * (1.0 - a.sin()), r.top() + k * (1.0 - a.cos()))
+    };
+    let mut m = Mesh::default();
+    for (x, y) in (0..=PAS).map(coin).chain((1..=6).map(|i| (0.0, r.top() + k + (r.height() - k) * i as f32 / 6.0))) {
+        m.colored_vertex(pos2(r.left() + x, y), couleur(y));
+        m.colored_vertex(pos2(r.right() - x, y), couleur(y));
+    }
+    for i in 0..(PAS + 6) as u32 {
+        let b = i * 2;
+        m.add_triangle(b, b + 1, b + 2);
+        m.add_triangle(b + 1, b + 2, b + 3);
+    }
+    p.add(m);
+    // Le bord : vif en haut, il s'efface en descendant sur les côtés.
+    let vif = mix(col, Color32::WHITE, 0.25);
+    let gauche: Vec<Pos2> = (0..=PAS).rev().map(coin).map(|(x, y)| pos2(r.left() + x, y)).collect();
+    let droite = (0..=PAS).map(coin).map(|(x, y)| pos2(r.right() - x, y));
+    p.add(Shape::line(gauche.into_iter().chain(droite).collect(), Stroke::new(2.0_f32, vif)));
+    let mut m = Mesh::default();
+    for (i, x) in [r.left(), r.right()].into_iter().enumerate() {
+        let b = i as u32 * 4;
+        for (y, c) in [(r.top() + k, vif), (r.bottom(), Color32::TRANSPARENT)] {
+            m.colored_vertex(pos2(x - 0.9, y), c);
+            m.colored_vertex(pos2(x + 0.9, y), c);
+        }
+        m.add_triangle(b, b + 1, b + 2);
+        m.add_triangle(b + 1, b + 2, b + 3);
+    }
+    if r.height() > k {
+        p.add(m);
+    }
+}
+
+/// Colonnes côte à côte, par paires.
+pub fn paires(ui: &Ui, r: Rect, v: &[Paire], cols: [Color32; 2]) {
+    const NOMBRE: f32 = 26.0;
+    const NOM: f32 = 22.0;
+    let p = ui.painter();
+    let zone = Rect::from_min_max(pos2(r.left(), r.top() + NOMBRE), pos2(r.right(), r.bottom() - NOM));
+    for part in [0.5, 1.0] {
+        p.hline(zone.x_range(), zone.bottom() - part * zone.height(), Stroke::new(1.0_f32, blanc(16)));
+    }
+    let part = zone.width() / v.len() as f32;
+    let large = (part * 0.36).min(62.0).round();
+    for (i, q) in v.iter().enumerate() {
+        let milieu = (zone.left() + part * (i as f32 + 0.5)).round();
+        for (k, v) in q.valeurs.iter().enumerate() {
+            let x = milieu + if k == 0 { -large - 4.0 } else { 4.0 };
+            let h = (compteur(ui, ("colonne", i, k), v.as_ref().map_or(0.0, |v| v.0.clamp(0.0, 1.0))) * zone.height()).round();
+            if h > 1.0 {
+                colonne(p, Rect::from_min_max(pos2(x, zone.bottom() - h), pos2(x + large, zone.bottom())), cols[k], [0.85, 0.52][k]);
+            }
+            let (dit, c) = v.as_ref().map_or(("–", discret()), |v| (v.1.as_str(), BLANC));
+            p.text(pos2(x + large / 2.0, zone.bottom() - h - 13.0), Align2::CENTER_CENTER, dit, gras(SECTION), c);
+        }
+        p.text(pos2(milieu, r.bottom() - 8.0), Align2::CENTER_CENTER, q.nom, corps(PETIT), discret());
+    }
+    p.hline(zone.x_range(), zone.bottom(), Stroke::new(1.0_f32, blanc(44)));
 }
 
 /// Barre horizontale avec son nom et sa valeur.

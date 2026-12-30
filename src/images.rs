@@ -10,6 +10,7 @@ use crate::{art, win};
 
 pub const ICON: u32 = 160;
 
+#[derive(Clone)]
 pub struct Look {
     pub id: String,
     pub icon: Option<ColorImage>,

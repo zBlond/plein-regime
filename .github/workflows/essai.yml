@@ -22,6 +22,10 @@ jobs:
       - run: |
           mkdir s
           cp $(find target -name PleinRegime.exe -path '*release/PleinRegime.exe') $(find target -name essai.exe -path '*examples/essai.exe') s/
+          for f in jeu etat touche; do x86_64-w64-mingw32-gcc -O1 -o s/$f.exe essai_c/$f.c; done
+          mv s/jeu.exe s/javaw.exe
+          pip download glfw==2.11.1 --no-deps --only-binary :all: --platform win_amd64 -d w
+          unzip -qo w/*.whl -d w && find w -name glfw3.dll -exec cp {} s/ \; -quit && find w -name 'msvcr*.dll' -exec cp {} s/ \;
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: essai
@@ -56,18 +60,23 @@ jobs:
           echo "::notice title=$t::$(echo "$r" | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0}')"
           F
       - run: bash dire.sh calculs ./essai.exe calculs
-      - name: Appli rouverte en fond
-        shell: pwsh
+      - name: Plein écran sans bordure
         run: |
-          $ErrorActionPreference = 'Continue'
-          Add-Type -Name U -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h); [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();'
-          New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Essai -Value '"C:\Essai dossier\essaidemarrage.exe" -silencieux' -Force | Out-Null
-          $r = @()
-          foreach ($c in @(@('C:\Windows\System32\charmap.exe',''), @('C:\Windows\regedit.exe','-m'), @('C:\Windows\System32\msinfo32.exe',''))) {
-            $o = (./essai.exe discret $c[0] $c[1]) -join ' | '
-            Start-Sleep 5
-            $p = Get-Process ([IO.Path]::GetFileNameWithoutExtension($c[0])) -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($p) { $p.Refresh(); $r += "$($c[0]) : $o ; fenêtre $($p.MainWindowHandle) réduite $([W.U]::IsIconic($p.MainWindowHandle)) devant $([W.U]::GetForegroundWindow() -eq $p.MainWindowHandle)" } else { $r += "$($c[0]) : $o ; pas ouvert" }
-          }
-          echo "::notice title=discret::$($r -join '%0A')"
-          exit 0
+          cat > f11.sh <<'F'
+          ./javaw.exe & sleep 6
+          echo "avant : $(./etat.exe | grep GLFW30)"
+          ./essai.exe cadre 26 & sleep 4
+          for n in 1 2 3; do echo "F11 $n : $(./touche.exe)"; sleep 2; ./etat.exe | grep GLFW30; done
+          sleep 16; echo "appli fermée : $(./etat.exe | grep GLFW30)"
+          echo "F11 au jeu : $(./touche.exe)"; sleep 2; ./etat.exe | grep GLFW30; cat jeu.txt
+          taskkill //F //IM javaw.exe
+          F
+          T=120 bash dire.sh f11 bash f11.sh
+      - name: Overlay par-dessus
+        run: |
+          cat > duo.sh <<'F'
+          ./javaw.exe & sleep 5; ./touche.exe; sleep 1; ./touche.exe; sleep 1; ./essai.exe duo f | grep overlay
+          taskkill //F //IM javaw.exe
+          F
+          T=60 bash dire.sh duo bash duo.sh
+      - run: T=400 bash dire.sh etat ./essai.exe etat

@@ -3,7 +3,7 @@
 //! Même principe que PresentMon : Windows signale chaque image affichée via son
 //! journal de traçage (ETW). Rien n'est injecté dans le jeu ni lu dans sa mémoire.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::null;
@@ -82,8 +82,7 @@ struct State {
     /// Heure du dernier retour au premier plan. Windows livre les images avec jusqu'à une
     /// seconde de retard : celles d'avant le retour ne comptent pas non plus.
     back: i64,
-    /// (processus, source, fenêtre de rendu)
-    flows: HashMap<(u32, u8, u64), Flux>,
+    flows: HashMap<Key, Flux>,
     polled: Instant,
 }
 
@@ -302,6 +301,20 @@ impl Fps {
         if f.hitches == 0 { String::new() } else { format!("moins de 70 ms : {a}, de 70 à 100 : {b}, de 100 à 200 : {c}, plus : {d}") }
     }
 
+    /// D'où viennent les images comptées, pour le journal. La source retenue est entre crochets.
+    pub fn sources(&self) -> String {
+        let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = g.as_ref() else { return String::new() };
+        let main = pick_key(&s.flows);
+        let mut l: Vec<_> = s.flows.iter().filter(|(_, f)| f.frames > 60).collect();
+        l.sort_by_key(|(_, f)| std::cmp::Reverse(f.frames));
+        let say = |(k, f): (&Key, &Flux)| {
+            let t = format!("{} {} (programme {})", ["DirectX", "DirectX 9", "OpenGL ou Vulkan"][k.1 as usize], f.frames, k.0);
+            if main == Some(*k) { format!("[{t}]") } else { t }
+        };
+        l.into_iter().take(4).map(say).collect::<Vec<_>>().join(", ")
+    }
+
     /// Saccades depuis le début.
     pub fn hitches(&self) -> u32 {
         let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -314,7 +327,11 @@ impl Fps {
         let s = g.as_mut()?;
         let dt = s.polled.elapsed().as_secs_f32();
         s.polled = Instant::now();
-        let best = pick(&s.flows).map(|f| f.recent);
+        // Le flux principal ne bouge plus : le jeu vient de prendre la suite de son lanceur.
+        let best = pick(&s.flows)
+            .map(|f| f.recent)
+            .filter(|n| *n > 0)
+            .or_else(|| main_key(&s.flows, 0, |f| f.recent as u64).map(|k| s.flows[&k].recent));
         s.flows.values_mut().for_each(|f| f.recent = 0);
         best.filter(|n| *n > 0 && dt > 0.2).map(|n| n as f32 / dt)
     }
@@ -339,14 +356,23 @@ fn now() -> i64 {
     ((t.dwHighDateTime as i64) << 32) | t.dwLowDateTime as i64
 }
 
-/// Le flux principal du jeu. Les sources DirectX passent avant le noyau, qui
-/// compterait les mêmes images une deuxième fois.
-fn pick_key(flows: &HashMap<(u32, u8, u64), Flux>) -> Option<(u32, u8, u64)> {
-    let best = |kernel: bool| flows.iter().filter(|((_, s, _), _)| (*s == 2) == kernel).max_by_key(|(_, f)| f.frames);
-    best(false).filter(|(_, f)| f.frames > 60).or_else(|| best(true)).map(|(k, _)| *k)
+/// Programme, source, fenêtre de rendu.
+type Key = (u32, u8, u64);
+
+/// Le flux principal du jeu, selon ce que `weight` compte. Pour un même programme, DirectX passe
+/// avant le noyau, qui compterait les mêmes images une deuxième fois. Entre deux programmes,
+/// celui qui en a le plus : un lanceur en DirectX ne cache pas un jeu en OpenGL.
+fn main_key(flows: &HashMap<Key, Flux>, least: u64, weight: impl Fn(&Flux) -> u64) -> Option<Key> {
+    let best = |pid: u32, kernel: bool| flows.iter().filter(|((p, s, _), _)| *p == pid && (*s == 2) == kernel).map(|(k, f)| (*k, weight(f))).max_by_key(|x| x.1);
+    let pids: BTreeSet<u32> = flows.keys().map(|k| k.0).collect();
+    pids.into_iter().filter_map(|p| best(p, false).filter(|x| x.1 > least).or_else(|| best(p, true))).max_by_key(|x| x.1).map(|x| x.0)
 }
 
-fn pick(flows: &HashMap<(u32, u8, u64), Flux>) -> Option<&Flux> {
+fn pick_key(flows: &HashMap<Key, Flux>) -> Option<Key> {
+    main_key(flows, 60, |f| f.frames)
+}
+
+fn pick(flows: &HashMap<Key, Flux>) -> Option<&Flux> {
     flows.get(&pick_key(flows)?)
 }
 
@@ -396,6 +422,38 @@ pub fn self_check() -> Score {
     drop(g);
     *STATE.lock().unwrap() = None;
     s
+}
+
+/// Minecraft : son lanceur dessine d'abord sa propre fenêtre avec DirectX, puis le jeu tourne en
+/// OpenGL dans un autre programme. C'est lui qu'il faut compter. Un jeu DirectX, vu aussi par le
+/// noyau, garde sa propre mesure.
+pub fn launcher_check() -> bool {
+    let fresh = || *STATE.lock().unwrap() = Some(State { pids: vec![7, 8], away: false, back: 0, flows: HashMap::new(), polled: Instant::now() });
+    let main = || STATE.lock().unwrap().as_ref().and_then(|s| pick_key(&s.flows));
+    let mut t = 1_000_000i64;
+    fresh();
+    for _ in 0..900 {
+        t += 200_000;
+        record(8, 1, 5, t);
+    }
+    let menu = main() == Some((8, 1, 5));
+    for _ in 0..6000 {
+        t += 166_667;
+        record(7, 2, 0, t);
+    }
+    let game = main() == Some((7, 2, 0));
+    fresh();
+    for i in 0..6000 {
+        t += 166_667;
+        record(7, 0, 1, t);
+        record(7, 2, 0, t + 1);
+        if i % 3 == 0 {
+            record(7, 2, 0, t + 2);
+        }
+    }
+    let directx = main() == Some((7, 0, 1));
+    *STATE.lock().unwrap() = None;
+    menu && game && directx
 }
 
 /// Une minute et demie au lancement, dont une hors du jeu, puis dix minutes à 60 images par

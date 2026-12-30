@@ -1144,11 +1144,28 @@ pub fn uptime() -> Duration {
     Duration::from_millis(unsafe { GetTickCount64() })
 }
 
+/// Attend la fin de la copie dont celle-ci prend la suite, puis laisse à la carte graphique
+/// le temps de revenir.
+pub fn wait_for_end() {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    for _ in 0..100 {
+        let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(INSTANCE).as_ptr()) };
+        if h.is_null() {
+            break;
+        }
+        unsafe { CloseHandle(h) };
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+}
+
+const INSTANCE: &str = "PleinRegime_instance_unique";
+
 /// Faux si l'appli est déjà ouverte : sa fenêtre revient alors devant. Une version
 /// plus ancienne, elle, remet tout en état, se ferme et laisse la place.
 pub fn single_instance(title: &str) -> bool {
     unsafe {
-        let h = CreateMutexW(null(), 0, wide("PleinRegime_instance_unique").as_ptr());
+        let h = CreateMutexW(null(), 0, wide(INSTANCE).as_ptr());
         if h.is_null() || GetLastError() != ERROR_ALREADY_EXISTS {
             return true; // la poignée reste ouverte volontairement jusqu'à la fin
         }

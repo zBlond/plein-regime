@@ -23,8 +23,9 @@ use crate::games::{Game, Store};
 use crate::history::{self, Play, Setup};
 use crate::laptop;
 use crate::limits::{Facts, Tally};
-use crate::metrics::{self, Card, Mean, Parts, Probe, Sample};
+use crate::metrics::{self, Card, Mean, Parts, Probe, Sample, TOO_HOT};
 use crate::tidy;
+use crate::frame::{self, Frame};
 use crate::overlay::{self, Measure, Overlay, Reading, Shown};
 use crate::ram;
 use crate::sound::{self, Sound};
@@ -377,15 +378,15 @@ impl Engine {
         }
         let secs = self.status.lock().unwrap().since.map(|t| t.elapsed().as_secs());
         let message = match (failed.is_empty(), run, secs) {
-            (false, ..) => dire!("Non rétabli : {}. Un redémarrage du PC règle le reste.", "Not restored: {}. Restarting the PC fixes the rest.", failed.join(", ")),
-            (_, Run::Quiet, None | Some(0..MIN_QUIET)) => mot("Partie sans boost trop courte pour compter : il faut 10 minutes.", "Session without boost too short to count: 10 minutes are needed.").into(),
+            (false, ..) => dire!("Non rétabli : {}. Redémarre le PC.", "Not restored: {}. Restart the PC.", failed.join(", ")),
+            (_, Run::Quiet, None | Some(0..MIN_QUIET)) => mot("Partie sans boost trop courte : il faut 10 min.", "Session without boost too short: 10 min needed.").into(),
             (_, Run::Quiet, _) => mot("Partie sans boost enregistrée.", "Session without boost saved.").into(),
-            (_, _, None) if !self.stop.load(Ordering::SeqCst) => mot("Le jeu n'a pas démarré : réglages remis comme avant.", "The game did not start: settings are back as they were.").into(),
-            (_, _, Some(0..MIN_PLAY)) => mot("Réglages remis comme avant. Moins d'une minute de jeu : pas ajouté à l'historique.", "Settings are back as they were. Under a minute of play: not added to the history.").into(),
-            _ => mot("Réglages remis comme avant.", "Settings are back as they were.").into(),
+            (_, _, None) if !self.stop.load(Ordering::SeqCst) => mot("Le jeu n'a pas démarré : réglages remis.", "The game did not start: settings restored.").into(),
+            (_, _, Some(0..MIN_PLAY)) => mot("Réglages remis. Moins d'une minute de jeu : non comptée.", "Settings restored. Under a minute of play: not counted.").into(),
+            _ => mot("Réglages remis.", "Settings restored.").into(),
         };
         // Avec l'option « Garder », ce ne serait pas vrai.
-        let message = if boosted && Config::load().keep { message.replace("églages remis comme avant", "églages remis, sauf ceux que tu gardes").replace("ettings are back as they were", "ettings are back, except the ones you keep") } else { message };
+        let message = if boosted && Config::load().keep { message.replace("églages remis", "églages remis, sauf ceux que tu gardes").replace("ettings restored", "ettings restored, except the ones you keep") } else { message };
         let closed = s.later.into_iter().filter(Closed::gone).collect();
         self.finish(&game, run, setup, score, message, closed);
     }
@@ -465,8 +466,8 @@ impl Engine {
             let mut last = Phase::Idle;
             let mut next = Instant::now() + Duration::from_millis(400);
             let mut scan = Instant::now();
-            let mut hot: Option<Instant> = None;
             let mut shown: Option<Overlay> = None;
+            let mut wide: Option<Frame> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(120));
                 let phase = me.phase();
@@ -486,9 +487,10 @@ impl Engine {
                         _ => 0,
                     };
                     if wait > 0 {
-                        me.measure(&mut probe, phase, &mut hot);
+                        me.measure(&mut probe, phase);
                     }
                     me.overlay(&mut shown);
+                    me.frame(&mut wide);
                     next = Instant::now() + Duration::from_millis(if wait == 0 { 1000 } else { wait });
                     if visible {
                         wake();
@@ -505,19 +507,12 @@ impl Engine {
         });
     }
 
-    fn measure(&self, probe: &mut Probe, phase: Phase, hot: &mut Option<Instant>) {
-        let (list, playing, limit) = {
+    fn measure(&self, probe: &mut Probe, phase: Phase) {
+        let (list, playing) = {
             let s = self.shared.lock().unwrap();
-            (apps::catalog(&s.cfg.custom_apps), s.playing.clone(), s.cfg.heat_limit)
+            (apps::catalog(&s.cfg.custom_apps), s.playing.clone())
         };
         let s = probe.sample(&playing, &list);
-        if phase == Phase::Playing && limit > 0 && s.heat.is_some_and(|h| h >= limit as f32) {
-            if hot.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) {
-                *hot = Some(Instant::now());
-                sound::play(Sound::Heat);
-                self.say(Outcome::Failed, dire!("Carte graphique à {:.0} °C : baisse les réglages du jeu", "Graphics card at {:.0} °C: lower the game settings", s.heat.unwrap_or(0.0)));
-            }
-        }
         let away = self.status.lock().unwrap().away;
         let mut l = self.live.lock().unwrap();
         if phase == Phase::Playing {
@@ -691,7 +686,7 @@ impl Engine {
                 return;
             }
         }
-        self.say(Outcome::Failed, mot("Alimentation : ce PC ne propose pas le mode performances", "Power: this PC has no performance mode"));
+        self.say(Outcome::Failed, mot("Alimentation : pas de mode performances sur ce PC", "Power: no performance mode on this PC"));
     }
 
     /// Le lanceur du jeu choisi doit rester ouvert.
@@ -1004,6 +999,9 @@ impl Engine {
         if let Some(l) = fps.as_ref().map(|f| f.lengths()).filter(|l| !l.is_empty()) {
             log(&format!("  durée des saccades : {l}"));
         }
+        if let Some(l) = fps.as_ref().map(|f| f.sources()) {
+            log(&format!("  images vues : {}", if l.is_empty() { "aucune" } else { &l }));
+        }
         drop(fps);
         score
     }
@@ -1028,17 +1026,23 @@ impl Engine {
         let l = self.live.lock().unwrap();
         let s = &l.sample;
         let part = |v: f32| l.ready.then_some(v * 100.0);
-        [fps, s.heat, part(s.parts_mem.total()), part(s.parts_cpu.total()), s.parts_gpu.map(|g| g.total() * 100.0)]
+        Measure::ALL.map(|m| match m {
+            Measure::Fps => fps,
+            Measure::Memory => part(s.parts_mem.total()),
+            Measure::Cpu => part(s.parts_cpu.total()),
+            Measure::Gpu => s.parts_gpu.map(|g| g.total() * 100.0),
+            Measure::Heat => s.heat,
+        })
     }
 
     /// Tient à jour l'overlay : pendant une partie, ou dès que l'appli est réduite en
     /// overlay. Sinon, il est retiré.
     fn overlay(&self, slot: &mut Option<Overlay>) {
         let playing = self.phase() == Phase::Playing && !self.status.lock().unwrap().leaving;
-        let (on, corner, percent, limit, wanted, pids) = {
+        let (on, corner, percent, opacity, stacked, wanted, pids) = {
             let s = self.shared.lock().unwrap();
             let c = &s.cfg;
-            (c.overlay, c.corner, c.overlay_scale, c.heat_limit, c.shown.clone(), s.pids.clone())
+            (c.overlay, c.corner, c.overlay_scale, c.overlay_opacity, c.overlay_stacked, c.shown.clone(), s.pids.clone())
         };
         if !(overlay::asked() || playing && on) || self.barred() {
             *slot = None;
@@ -1048,14 +1052,29 @@ impl Engine {
         let shown = Measure::ALL.into_iter().zip(read).filter(|(m, _)| wanted.contains(m)).filter_map(|(what, v)| {
             let v = v?;
             let alert = match what {
-                Measure::Heat => limit > 0 && v >= limit as f32,
+                Measure::Heat => v >= TOO_HOT,
                 Measure::Memory => v >= 95.0,
                 _ => false,
             };
             Some(Shown { what, value: v.round() as u32, alert })
         });
-        let r = Reading { shown: shown.collect(), corner, percent };
+        let r = Reading { shown: shown.collect(), corner, percent, opacity, stacked };
         slot.get_or_insert_with(Overlay::start).set(r, &pids);
+    }
+
+    /// Pendant une partie de Minecraft, prend F11 pour un plein écran où l'overlay se voit.
+    fn frame(&self, slot: &mut Option<Frame>) {
+        let id = {
+            let s = self.status.lock().unwrap();
+            (!s.leaving).then(|| s.id.clone())
+        };
+        let playing = self.phase() == Phase::Playing;
+        let s = self.shared.lock().unwrap();
+        if playing && s.cfg.overlay && s.cfg.borderless && s.games.iter().any(|g| Some(&g.id) == id.as_ref() && frame::concerns(g)) {
+            slot.get_or_insert_with(Frame::start).set(&s.pids);
+        } else {
+            *slot = None;
+        }
     }
 
     /// Un jeu où l'overlay est interdit est ouvert, ou va l'être.
@@ -1349,7 +1368,7 @@ pub fn recover() -> Option<String> {
     let mut s = Session::pending()?;
     let failed = restore(&mut s, false);
     Some(if failed.is_empty() {
-        mot("La dernière partie s'est arrêtée brutalement : tout a été remis comme avant.", "The last session ended abruptly: everything was put back as it was.").into()
+        mot("Partie coupée brutalement : tout a été remis.", "Session cut short: everything was restored.").into()
     } else {
         dire!("Dernière partie interrompue. Non rétabli : {}.", "Last session interrupted. Not restored: {}.", failed.join(", "))
     })
@@ -1397,12 +1416,12 @@ pub fn diagnose() -> Vec<Advice> {
     let mut v = vec![];
     let mut add = |key, text: String, fix| v.push(Advice { key, text, fix });
     if win::on_battery() {
-        add("batterie", mot("Le PC est sur batterie : branche-le, sinon il reste bridé.", "The PC is on battery: plug it in, or it stays slowed down.").into(), Fix::None);
+        add("batterie", mot("PC sur batterie : branche-le, sinon il est bridé.", "On battery: plug the PC in, or it is slowed down.").into(), Fix::None);
     }
     if let Some(cur) = win::current_mode() {
         let best = win::all_modes().into_iter().filter(|m| (m.w, m.h) == (cur.w, cur.h)).max_by_key(|m| m.hz);
         if let Some(b) = best.filter(|b| cur.hz > 1 && b.hz >= cur.hz + 10) {
-            add("ecran", dire!("Ton écran tourne à {} Hz alors qu'il peut monter à {} Hz.", "Your screen runs at {} Hz but can go up to {} Hz.", cur.hz, b.hz), Fix::Refresh(b));
+            add("ecran", dire!("Ton écran est à {} Hz, il peut monter à {} Hz.", "Your screen is at {} Hz, it can go up to {} Hz.", cur.hz, b.hz), Fix::Refresh(b));
         }
     }
     let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
@@ -1410,24 +1429,24 @@ pub fn diagnose() -> Vec<Advice> {
         // Quand la mémoire est pleine, Windows déborde sur le disque : il lui faut de la place.
         if free < 20 << 30 {
             let lettre = sys.trim_end_matches(':');
-            add("disque", dire!("Il ne reste que {} sur le disque {lettre}. Windows s'en sert quand la mémoire est pleine.", "Only {} left on drive {lettre}. Windows uses it when memory is full.", gb(free)), Fix::Storage);
+            add("disque", dire!("Plus que {} sur le disque {lettre}.", "Only {} left on drive {lettre}.", gb(free)), Fix::Storage);
         }
     }
     let days = win::uptime().as_secs() / 86_400;
     if days >= 7 {
-        add("redemarrage", dire!("Le PC n'a pas redémarré depuis {days} jours : un redémarrage aide.", "The PC has not restarted for {days} days: a restart helps."), Fix::None);
+        add("redemarrage", dire!("PC allumé depuis {days} jours : redémarre-le.", "PC on for {days} days: restart it."), Fix::None);
     }
     // Trop petit et figé à la main, le fichier d'échange fait planter les gros jeux.
     let m = win::memory();
     if win::fixed_page_file().is_some_and(|mb| mb < 4096) && m.total < 17 << 30 {
-        add("echange", mot("Fichier d'échange trop petit : remets-le en automatique (cherche « performances de Windows », onglet Avancé).", "Page file too small: set it back to automatic (search for “performance of Windows”, Advanced tab).").into(), Fix::None);
+        add("echange", mot("Fichier d'échange trop petit : mets-le en automatique (« performances de Windows », Avancé).", "Page file too small: set it to automatic (“performance of Windows”, Advanced).").into(), Fix::None);
     }
     let total = m.total;
     if total > 0 && total < 9 << 30 {
         if ram::slots().is_some_and(|s| s.free > 0) {
-            add("barrette", dire!("{} de mémoire, c'est juste pour les jeux récents. Un emplacement est libre : une barrette de plus aiderait.", "{} of memory is tight for recent games. One slot is free: one more stick would help.", gb(total)), Fix::None);
+            add("barrette", dire!("{} de RAM, c'est juste. Un emplacement est libre.", "{} of RAM is tight. One slot is free.", gb(total)), Fix::None);
         } else {
-            add("memoire", dire!("{} de mémoire : c'est juste pour les jeux récents, ferme tout ce que tu peux.", "{} of memory is tight for recent games: close everything you can.", gb(total)), Fix::None);
+            add("memoire", dire!("{} de RAM, c'est juste : ferme tes applis.", "{} of RAM is tight: close your apps.", gb(total)), Fix::None);
         }
     }
     v
