@@ -18,11 +18,9 @@ pub fn part_colors(accent: Color32) -> [Color32; 4] {
     [accent, blanc(205), blanc(112), blanc(26)]
 }
 
-/// Camembert évidé. Les parts sont entre 0 et 1, le reste est « libre ». `clic` : il mène
-/// à un détail, la main le montre.
-pub fn donut(ui: &mut Ui, id: &str, taille: f32, parts: &[Slice], centre: &str, sous: &str, clic: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(taille), if clic { Sense::click() } else { Sense::hover() });
-    let resp = if clic { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
+/// Camembert évidé. Les parts sont entre 0 et 1, le reste est « libre ».
+pub fn donut(ui: &mut Ui, id: &str, taille: f32, parts: &[Slice], centre: &str, sous: &str) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(taille), Sense::hover());
     let c = rect.center();
     let ep = taille * 0.135;
     let r = taille / 2.0 - ep / 2.0 - 1.0;
@@ -72,9 +70,8 @@ pub fn donut(ui: &mut Ui, id: &str, taille: f32, parts: &[Slice], centre: &str, 
     if !sous.is_empty() {
         p.text(c + vec2(0.0, 14.0), Align2::CENTER_CENTER, sous, corps(PETIT), discret());
     }
-    match bulle {
-        Some(b) => resp.on_hover_text_at_pointer(RichText::new(b).font(moyen(PETIT))),
-        None => resp,
+    if let Some(b) = bulle {
+        resp.on_hover_text_at_pointer(RichText::new(b).font(moyen(PETIT)));
     }
 }
 
@@ -118,8 +115,61 @@ pub fn courbe(ui: &mut Ui, r: Rect, v: &[(f32, f32)], duree_vue: f32, col: Color
         p.circle_filled(q, 4.0, BLANC);
         let val = (r.bottom() - q.y) / r.height() * 100.0;
         let ago = ((r.right() - q.x) / pas).round();
-        resp.on_hover_text_at_pointer(RichText::new(dire!("{val:.0} %, il y a {ago:.0} s", "{val:.0} %, {ago:.0} s ago")).font(moyen(PETIT)));
+        resp.on_hover_text_at_pointer(RichText::new(dire!("{val:.0} °C, il y a {ago:.0} s", "{val:.0} °C, {ago:.0} s ago")).font(moyen(PETIT)));
     }
+}
+
+/// Une mesure en direct, de 0 à 100 %, qui avance de droite à gauche : le jeu en bas, les applis
+/// par-dessus, puis le reste. Chaque point est (il y a combien de secondes, les trois parts,
+/// débit). `lire` : ce que dit la bulle, sous le curseur.
+pub fn direct(ui: &mut Ui, r: Rect, v: &[(f32, [f32; 3], f64)], duree_vue: f32, cols: [Color32; 3], lire: impl Fn([f32; 3], f64) -> String) {
+    const ECHELLE: f32 = 42.0;
+    let r = Rect::from_min_max(pos2(r.left() + ECHELLE, r.top() + 6.0), pos2(r.right() - 4.0, r.bottom() - 20.0));
+    let p = ui.painter().clone();
+    for (part, clair) in [(0.0, 44), (0.5, 18), (1.0, 18)] {
+        let y = r.bottom() - part * r.height();
+        p.hline(r.x_range(), y, Stroke::new(1.0_f32, blanc(clair)));
+        p.text(pos2(r.left() - 8.0, y), Align2::RIGHT_CENTER, format!("{:.0} %", part * 100.0), corps(PETIT), discret());
+    }
+    let bas = r.bottom() + 13.0;
+    p.text(pos2(r.left(), bas), Align2::LEFT_CENTER, dire!("il y a {:.0} min", "{:.0} min ago", duree_vue / 60.0), corps(PETIT), discret());
+    p.text(pos2(r.right(), bas), Align2::RIGHT_CENTER, mot("maintenant", "now"), corps(PETIT), discret());
+    let p = p.with_clip_rect(r.expand2(vec2(0.0, 3.0)));
+    let pas = r.width() / duree_vue;
+    // Le dernier point reste collé à droite entre deux mesures.
+    let zero = v.last().map_or(0.0, |x| x.0);
+    let x = |age: f32| r.right() - (age - zero) * pas;
+    let y = |t: f32| r.bottom() - t.clamp(0.0, 1.0) * r.height();
+    if v.len() < 2 {
+        return;
+    }
+    // Chaque part est posée sur celles d'avant.
+    let haut = |q: &[f32; 3], k: usize| q[..k].iter().sum::<f32>();
+    for k in 0..3 {
+        if v.iter().all(|q| q.1[k] < 0.002) {
+            continue;
+        }
+        let mut m = Mesh::default();
+        for (age, q, _) in v {
+            m.colored_vertex(pos2(x(*age), y(haut(q, k + 1))), cols[k].gamma_multiply(0.42));
+            m.colored_vertex(pos2(x(*age), y(haut(q, k))), cols[k].gamma_multiply(0.24));
+        }
+        for i in 0..v.len() as u32 - 1 {
+            let b = i * 2;
+            m.add_triangle(b, b + 1, b + 2);
+            m.add_triangle(b + 1, b + 2, b + 3);
+        }
+        p.add(m);
+        p.add(Shape::line(v.iter().map(|(age, q, _)| pos2(x(*age), y(haut(q, k + 1)))).collect(), Stroke::new(2.0_f32, cols[k])));
+    }
+    // Lecture au survol : les trois parts au même moment.
+    let resp = ui.interact(r, ui.id().with("direct"), Sense::hover());
+    let Some(h) = resp.hover_pos() else { return };
+    let Some((age, q, debit)) = v.iter().min_by(|a, b| (x(a.0) - h.x).abs().total_cmp(&(x(b.0) - h.x).abs())) else { return };
+    p.vline(x(*age), r.y_range(), Stroke::new(1.0_f32, blanc(90)));
+    p.circle_filled(pos2(x(*age), y(haut(q, 3))), 4.0, BLANC);
+    let ago = (age - zero).round();
+    resp.on_hover_text_at_pointer(RichText::new(dire!("{}\nIl y a {ago:.0} s", "{}\n{ago:.0} s ago", lire(*q, *debit))).font(moyen(PETIT)));
 }
 
 /// Nombre qui glisse vers sa nouvelle valeur au lieu de sauter.
@@ -236,9 +286,9 @@ pub fn reperes(ui: &mut Ui, items: &[(&str, bool)], col: Color32) {
 }
 
 /// Repères de couleur suivis de leur nom : en ligne ou en colonne, selon la mise en page.
-pub fn legende(ui: &mut Ui, items: &[(&str, Color32)]) {
+pub fn legende(ui: &mut Ui, items: &[(impl AsRef<str>, Color32)]) {
     for (n, c) in items {
-        let g = ui.painter().layout_no_wrap((*n).into(), corps(TEXTE), discret());
+        let g = ui.painter().layout_no_wrap(n.as_ref().into(), corps(TEXTE), discret());
         let (r, _) = ui.allocate_exact_size(vec2(18.0 + g.size().x + 6.0, 20.0), Sense::hover());
         let p = ui.painter();
         p.rect_filled(Rect::from_center_size(pos2(r.left() + 5.0, r.center().y), Vec2::splat(10.0)), CornerRadius::same(3), *c);

@@ -889,8 +889,10 @@ pub fn animations_enabled() -> bool {
     v != 0
 }
 
-pub fn set_animations(on: bool) {
-    unsafe { SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, on as usize as *mut c_void, SPIF_SENDCHANGE) };
+/// `lasting` : le choix tient aussi après un redémarrage.
+pub fn set_animations(on: bool, lasting: bool) {
+    let how = if lasting { SPIF_SENDCHANGE | SPIF_UPDATEINIFILE } else { SPIF_SENDCHANGE };
+    unsafe { SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, on as usize as *mut c_void, how) };
 }
 
 pub fn broadcast_theme_change() {
@@ -1103,6 +1105,34 @@ pub fn now() -> Date {
     }
 }
 
+/// Une fonction d'une bibliothèque de Windows, si ce Windows l'a.
+pub fn system(dll: &str, name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    unsafe {
+        let m = LoadLibraryExW(wide(dll).as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if m.is_null() { None } else { GetProcAddress(m, name.as_ptr() as *const u8) }
+    }
+}
+
+/// Empêche le PC de s'endormir, le temps d'une installation.
+pub fn stay_awake(on: bool) {
+    unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
+}
+
+/// Noms des cartes graphiques branchées.
+pub fn adapters() -> Vec<String> {
+    let mut out = vec![];
+    let mut d: DISPLAY_DEVICEW = unsafe { zeroed() };
+    d.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+    let mut i = 0;
+    while unsafe { EnumDisplayDevicesW(null(), i, &mut d, 0) } != 0 {
+        let n = d.DeviceString.iter().position(|c| *c == 0).unwrap_or(d.DeviceString.len());
+        out.push(String::from_utf16_lossy(&d.DeviceString[..n]));
+        i += 1;
+    }
+    out
+}
+
 pub fn disk_free(path: &str) -> Option<(u64, u64)> {
     let (mut free, mut total) = (0u64, 0u64);
     unsafe {
@@ -1180,6 +1210,15 @@ fn explorer() -> String {
 
 /// Lance un programme ou un lien (steam://…) avec les droits normaux.
 pub fn launch(target: &str, args: &str) -> bool {
+    start(target, args, false)
+}
+
+/// Le même, réduit et sans passer devant : pour une appli qui vit près de l'horloge.
+pub fn launch_quietly(target: &str, args: &str) -> bool {
+    start(target, args, true)
+}
+
+fn start(target: &str, args: &str, quiet: bool) -> bool {
     let is_link = target.contains("://") || target.starts_with("ms-settings:") || target.to_lowercase().ends_with(".lnk") || target.starts_with(STORE);
     let (exe, cmd) = if is_link {
         let e = explorer();
@@ -1192,6 +1231,10 @@ pub fn launch(target: &str, args: &str) -> bool {
     unsafe {
         let mut si: STARTUPINFOW = zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
+        if quiet {
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_SHOWMINNOACTIVE as u16;
+        }
         let mut pi: PROCESS_INFORMATION = zeroed();
         let (wexe, mut wcmd, wdir) = (wide(&exe), wide(&cmd), wide(&dir));
         if let Some(t) = desktop_token() {
@@ -1205,7 +1248,7 @@ pub fn launch(target: &str, args: &str) -> bool {
             }
             // Le programme exige lui-même les droits d'administrateur : on les lui laisse.
             if GetLastError() == ERROR_ELEVATION_REQUIRED {
-                return shell_open(target, args, &dir);
+                return shell_open(target, args, &dir, quiet);
             }
         }
         // Repli : l'explorateur ouvre la cible avec les droits normaux.
@@ -1218,18 +1261,18 @@ pub fn launch(target: &str, args: &str) -> bool {
                 return true;
             }
         }
-        shell_open(target, args, &dir)
+        shell_open(target, args, &dir, quiet)
     }
 }
 
-unsafe fn shell_open(target: &str, args: &str, dir: &str) -> bool {
+unsafe fn shell_open(target: &str, args: &str, dir: &str, quiet: bool) -> bool {
     let r = ShellExecuteW(
         null_mut(),
         wide("open").as_ptr(),
         wide(target).as_ptr(),
         wide(args).as_ptr(),
         wide(dir).as_ptr(),
-        SW_SHOWNORMAL,
+        if quiet { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL },
     );
     r as isize > 32
 }
@@ -1489,18 +1532,43 @@ pub fn windows_build() -> u32 {
     })
 }
 
-/// Windows peut-il flouter ce qu'il y a derrière, en ce moment ? Pas quand ses effets de
-/// transparence sont coupés ou la batterie économisée.
-pub fn can_frost() -> bool {
+/// Pourquoi Windows ne floute pas ce qu'il y a derrière, en ce moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Frost {
+    Yes,
+    /// Windows trop ancien.
+    Old,
+    /// Effets de transparence coupés dans les paramètres.
+    Effects,
+    /// Batterie économisée.
+    Saver,
+}
+
+const THEME: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+/// Remet les effets de transparence de Windows, à la demande de l'utilisateur.
+pub fn allow_effects() -> bool {
+    let ok = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(THEME).and_then(|(k, _)| k.set_value("EnableTransparency", &1u32)).is_ok();
+    broadcast_theme_change();
+    ok
+}
+
+/// Windows peut-il flouter ce qu'il y a derrière, en ce moment ?
+pub fn frost() -> Frost {
     let effects = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+        .open_subkey(THEME)
         .and_then(|k| k.get_value::<u32, _>("EnableTransparency"))
         .unwrap_or(1);
     let saver = unsafe {
         let mut s: SYSTEM_POWER_STATUS = zeroed();
         GetSystemPowerStatus(&mut s) != 0 && s.SystemStatusFlag == 1
     };
-    windows_build() >= 17_134 && effects != 0 && !saver
+    match () {
+        _ if windows_build() < 17_134 => Frost::Old,
+        _ if effects == 0 => Frost::Effects,
+        _ if saver => Frost::Saver,
+        _ => Frost::Yes,
+    }
 }
 
 /// Le flou est-il demandé ?

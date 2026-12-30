@@ -23,7 +23,7 @@ use crate::games::{Game, Store};
 use crate::history::{self, Play, Setup};
 use crate::laptop;
 use crate::limits::{Facts, Tally};
-use crate::metrics::{self, Card, Mean, Probe, Sample};
+use crate::metrics::{self, Card, Mean, Parts, Probe, Sample};
 use crate::tidy;
 use crate::overlay::{self, Measure, Overlay, Reading, Shown};
 use crate::ram;
@@ -61,11 +61,32 @@ pub struct Session {
     hinted: Vec<Slowed>,
     screens: bool,
     toasts: bool,
-    /// Programme et options de relance.
-    reopen: Vec<(String, String)>,
-    /// Applis restées ouvertes sur une question : programmes, relance, options.
-    /// Si tu les fermes pendant la partie, elles reviennent aussi.
-    asked: Vec<(Vec<String>, String, String)>,
+    /// Applis qui étaient près de l'horloge : elles y reviennent seules, sans fenêtre.
+    reopen: Vec<Closed>,
+    /// Les autres restent fermées : une fenêtre qui surgit à la fin gêne. Elles sont proposées.
+    later: Vec<Closed>,
+}
+
+/// Une appli fermée pour la partie, et de quoi la rouvrir.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Closed {
+    pub label: String,
+    names: Vec<String>,
+    path: String,
+    args: String,
+}
+
+impl Closed {
+    /// Déjà rouverte à la main : la relancer ouvrirait une deuxième fenêtre.
+    fn gone(&self) -> bool {
+        !win::running(&self.names)
+    }
+    pub fn reopen(&self) {
+        if self.gone() {
+            win::launch(&self.path, &self.args);
+        }
+    }
 }
 
 const SESSION: &str = "session.json";
@@ -114,16 +135,23 @@ pub enum Phase {
 pub struct Summary {
     pub play: Play,
     pub played: bool,
+    /// Partie suivie d'elle-même : un mot suffit, sans ouvrir de bilan.
+    pub quiet: bool,
     pub message: String,
+    /// Applis fermées pour la partie, et restées fermées.
+    pub closed: Vec<Closed>,
 }
 
 #[derive(Default)]
 pub struct Status {
     pub phase: Phase,
+    /// Le jeu vient de se fermer : le boost va s'arrêter.
+    pub leaving: bool,
     pub game: String,
     pub id: String,
-    /// Partie témoin : on mesure sans rien changer.
-    pub witness: bool,
+    /// Partie sans boost, suivie d'elle-même : on mesure sans rien changer, l'appli reste
+    /// libre, et un boost peut prendre la place.
+    pub quiet: bool,
     pub lines: Vec<Line>,
     pub since: Option<Instant>,
     pub free_before: u64,
@@ -138,8 +166,11 @@ pub struct Status {
 #[derive(Default)]
 pub struct Live {
     pub sample: Sample,
-    /// Mémoire, processeur, carte graphique, entre 0 et 1, avec l'heure de la mesure.
-    pub series: VecDeque<(Instant, [Option<f32>; 3])>,
+    /// Température de la carte graphique, avec l'heure de la mesure.
+    pub series: VecDeque<(Instant, f32)>,
+    /// Mémoire, processeur, carte graphique et disque : le jeu, les applis et le reste. Du
+    /// disque, on ne connaît que le total : il est rangé dans le reste.
+    pub flow: VecDeque<Tick>,
     pub card: Option<Card>,
     pub ready: bool,
     /// Dernière image dessinée : fenêtre réduite, on ralentit les mesures.
@@ -152,17 +183,24 @@ pub struct Live {
     stuck: String,
 }
 
+/// Une mesure de la courbe en direct.
+#[derive(Clone, Copy)]
+pub struct Tick {
+    pub at: Instant,
+    pub parts: [Option<Parts>; 4],
+    /// Octets lus et écrits par seconde.
+    pub speed: f64,
+}
+
 /// Durée montrée par les courbes.
 pub const SPAN: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Run {
-    /// Optimiser puis ouvrir le jeu.
-    Launch,
-    /// Optimiser seulement : l'utilisateur ouvre le jeu lui-même.
-    Only,
-    /// Ouvrir le jeu sans rien optimiser, pour comparer.
-    Witness,
+    /// Optimiser. Le jeu est déjà ouvert, ou l'utilisateur va l'ouvrir.
+    Boost,
+    /// Le jeu s'est ouvert sans qu'on demande rien : on mesure, sans rien changer ni bloquer.
+    Quiet,
 }
 
 #[derive(Clone, Default)]
@@ -190,6 +228,8 @@ struct Shared {
 
 /// En dessous, en secondes : un essai, pas une partie.
 const MIN_PLAY: u64 = 60;
+/// Une partie sans boost que personne n'a demandé de mesurer ne compte qu'à partir de là.
+const MIN_QUIET: u64 = 600;
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -223,6 +263,12 @@ impl Engine {
         self.status.lock().unwrap().phase
     }
 
+    /// La même, pour l'interface : une partie suivie d'elle-même ne bloque rien.
+    pub fn shown_phase(&self) -> Phase {
+        let s = self.status.lock().unwrap();
+        if s.quiet { Phase::Idle } else { s.phase }
+    }
+
     fn set_phase(&self, p: Phase) {
         self.status.lock().unwrap().phase = p;
     }
@@ -247,6 +293,23 @@ impl Engine {
     /// Lance le boost dans un fil séparé : l'interface reste fluide, et la
     /// remise en état marche même fenêtre réduite.
     pub fn start(&self, game: Game, run: Run) {
+        let quiet = self.shown_phase() != self.phase();
+        if quiet && run != Run::Quiet {
+            // La partie suivie sans boost laisse la place.
+            self.request_stop();
+            let me = self.clone();
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                while me.phase() != Phase::Idle && t.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                me.start(game, run)
+            });
+            return;
+        }
+        if run == Run::Boost && crate::health::busy() {
+            return;
+        }
         let cfg = self.shared.lock().unwrap().cfg.clone();
         {
             let mut s = self.status.lock().unwrap();
@@ -257,7 +320,7 @@ impl Engine {
                 phase: Phase::Boosting,
                 game: game.name.clone(),
                 id: game.id.clone(),
-                witness: run == Run::Witness,
+                quiet: run == Run::Quiet,
                 free_before: win::memory().free,
                 ..Default::default()
             };
@@ -276,7 +339,8 @@ impl Engine {
 
     fn run(&self, game: Game, cfg: Config, run: Run) {
         let p = cfg.profile(&game.id);
-        let setup = (run != Run::Witness).then(|| Setup::of(&p));
+        let boosted = run == Run::Boost;
+        let setup = boosted.then(|| Setup::of(&p));
         // Une session interrompue garde les vraies valeurs d'origine : on la rétablit
         // d'abord, sinon on noterait comme « avant » des réglages déjà modifiés.
         if Session::pending().is_some() {
@@ -284,11 +348,11 @@ impl Engine {
         }
         let mut s = Session { game: game.name.clone(), ..Default::default() };
         let mut mode_changed = false;
-        if run != Run::Witness {
+        if boosted {
             if !s.save() {
                 // Sans journal, pas de retour en arrière garanti : on ne touche à rien.
                 self.say(Outcome::Failed, mot("Impossible d'écrire dans AppData : rien n'a été modifié", "Cannot write to AppData: nothing was changed"));
-                self.finish(&game, None, None, mot("Boost annulé, rien n'a été modifié.", "Boost cancelled, nothing was changed.").into());
+                self.finish(&game, run, None, None, mot("Boost annulé, rien n'a été modifié.", "Boost cancelled, nothing was changed.").into(), vec![]);
                 return;
             }
             sound::play(Sound::Start);
@@ -301,36 +365,33 @@ impl Engine {
 
         let old = pids_of(&win::processes(), &game).into_iter().filter(|p| !win::any_window(&[*p])).collect();
         let presence = Presence::new(old);
-        if run != Run::Only && !self.stop.load(Ordering::SeqCst) {
-            if win::launch(&game.target, &game.args) {
-                self.say(Outcome::Done, dire!("{} se lance", "{} is starting", game.name));
-            } else {
-                self.say(Outcome::Failed, dire!("{} ne s'est pas lancé : ouvre-le toi-même", "{} did not start: open it yourself", game.name));
-            }
-        }
-        let score = self.watch(&s, &game, &p, run != Run::Witness, presence);
+        let score = self.watch(&s, &game, &p, boosted, presence);
 
         self.set_phase(Phase::Restoring);
         if mode_changed {
             win::reset_mode();
         }
-        let failed = if run == Run::Witness { vec![] } else { restore(&mut s, true) };
-        sound::play(Sound::End);
+        let failed = if boosted { restore(&mut s, true) } else { vec![] };
+        if run != Run::Quiet {
+            sound::play(Sound::End);
+        }
         let secs = self.status.lock().unwrap().since.map(|t| t.elapsed().as_secs());
         let message = match (failed.is_empty(), run, secs) {
             (false, ..) => dire!("Non rétabli : {}. Un redémarrage du PC règle le reste.", "Not restored: {}. Restarting the PC fixes the rest.", failed.join(", ")),
-            (_, Run::Witness, None) => mot("Le jeu n'a pas démarré : rien n'a été mesuré.", "The game did not start: nothing was measured.").into(),
-            (_, Run::Witness, Some(0..MIN_PLAY)) => mot("Partie trop courte pour être mesurée : il faut au moins une minute.", "Session too short to measure: at least one minute is needed.").into(),
-            (_, Run::Witness, _) => mot("Mesure sans boost enregistrée.", "Reading without boost saved.").into(),
-            (_, _, None) if !self.stop.load(Ordering::SeqCst) => mot("Le jeu n'a pas démarré : tout est remis comme avant.", "The game did not start: everything is back as it was.").into(),
-            (_, _, Some(0..MIN_PLAY)) => mot("Tout est remis comme avant. Moins d'une minute de jeu : pas ajouté à l'historique.", "Everything is back as it was. Under a minute of play: not added to the history.").into(),
-            _ => mot("Tout est remis comme avant.", "Everything is back as it was.").into(),
+            (_, Run::Quiet, None | Some(0..MIN_QUIET)) => mot("Partie sans boost trop courte pour compter : il faut 10 minutes.", "Session without boost too short to count: 10 minutes are needed.").into(),
+            (_, Run::Quiet, _) => mot("Partie sans boost enregistrée.", "Session without boost saved.").into(),
+            (_, _, None) if !self.stop.load(Ordering::SeqCst) => mot("Le jeu n'a pas démarré : réglages remis comme avant.", "The game did not start: settings are back as they were.").into(),
+            (_, _, Some(0..MIN_PLAY)) => mot("Réglages remis comme avant. Moins d'une minute de jeu : pas ajouté à l'historique.", "Settings are back as they were. Under a minute of play: not added to the history.").into(),
+            _ => mot("Réglages remis comme avant.", "Settings are back as they were.").into(),
         };
-        self.finish(&game, setup, score, message);
+        // Avec l'option « Garder », ce ne serait pas vrai.
+        let message = if boosted && Config::load().keep { message.replace("églages remis comme avant", "églages remis, sauf ceux que tu gardes").replace("ettings are back as they were", "ettings are back, except the ones you keep") } else { message };
+        let closed = s.later.into_iter().filter(Closed::gone).collect();
+        self.finish(&game, run, setup, score, message, closed);
     }
 
     /// `setup` : réglages du boost. Vide pour une partie sans boost.
-    fn finish(&self, game: &Game, setup: Option<Setup>, fps: Option<fps::Score>, message: String) {
+    fn finish(&self, game: &Game, run: Run, setup: Option<Setup>, fps: Option<fps::Score>, message: String, closed: Vec<Closed>) {
         let boosted = setup.is_some();
         log(&format!("  fin : {message} {fps:?}"));
         let lighten = tidy::left();
@@ -368,7 +429,12 @@ impl Engine {
             wanted,
             trace,
         };
-        let played = secs >= MIN_PLAY;
+        let quiet = run == Run::Quiet;
+        // Sans boost, ce sont dix minutes passées devant le jeu, pas dix minutes ouvert.
+        let played = if quiet { history::front(&play) >= MIN_QUIET } else { secs >= MIN_PLAY };
+        if quiet && !played {
+            log("  pas gardée : moins de 10 minutes devant le jeu");
+        }
         if played {
             if let Some((h, s)) = fps.and_then(|f| Some((f.hitches?, f.watched))) {
                 log(&format!("  saccades : {h} en {} min", s / 60));
@@ -382,7 +448,8 @@ impl Engine {
         st.since = None;
         st.fps = None;
         st.away = false;
-        st.ending = Some(Summary { play, played, message });
+        st.quiet = false;
+        st.ending = (played || !quiet).then_some(Summary { play, played, quiet, message, closed });
     }
 
     // ───────────── Mesures en continu ─────────────
@@ -430,9 +497,9 @@ impl Engine {
                 if changed {
                     wake();
                 }
-                if phase == Phase::Idle && scan.elapsed() > Duration::from_secs(3) {
+                if me.shown_phase() == Phase::Idle && scan.elapsed() > Duration::from_secs(3) {
                     scan = Instant::now();
-                    me.auto_boost();
+                    me.spot_game();
                 }
             }
         });
@@ -463,23 +530,31 @@ impl Engine {
                 (a, b) => a.or(b),
             };
         }
-        l.series.push_back((Instant::now(), [Some(s.parts_mem.total()), Some(s.parts_cpu.total()), s.parts_gpu.map(|g| g.total())]));
+        l.series.extend(s.heat.map(|h| (Instant::now(), h)));
         // Un point de plus que la durée montrée : la courbe touche le bord gauche.
         while l.series.get(1).is_some_and(|x| x.0.elapsed() > SPAN) {
             l.series.pop_front();
+        }
+        let disk = s.disk.map(|d| Parts { other: d.busy, ..Default::default() });
+        l.flow.push_back(Tick { at: Instant::now(), parts: [Some(s.parts_mem), Some(s.parts_cpu), s.parts_gpu, disk], speed: s.disk.map_or(0.0, |d| d.speed) });
+        while l.flow.get(1).is_some_and(|x| x.at.elapsed() > SPAN) {
+            l.flow.pop_front();
         }
         l.sample = s;
         l.ready = true;
     }
 
-    /// Boost automatique : un jeu connu vient d'apparaître.
-    fn auto_boost(&self) {
+    /// Un jeu connu est ouvert. S'il vient d'apparaître et que l'option est allumée, on booste.
+    /// Sinon, la partie est suivie sans rien changer, pour être comparée.
+    fn spot_game(&self) {
+        let quiet = self.phase() != Phase::Idle;
         let found = {
             let mut s = self.shared.lock().unwrap();
-            if !s.cfg.auto_boost {
+            let auto = s.cfg.auto_boost;
+            if !auto {
                 s.open = None;
             }
-            if (!s.cfg.auto_boost && s.ignore.is_none()) || s.games.is_empty() {
+            if s.games.is_empty() || quiet && !auto {
                 return;
             }
             let procs = win::processes();
@@ -488,15 +563,14 @@ impl Engine {
             if s.ignore.as_ref().is_some_and(|i| !on.contains(i)) {
                 s.ignore = None;
             }
-            if !s.cfg.auto_boost {
-                return;
-            }
-            let before = s.open.replace(on.clone()).unwrap_or_else(|| on.clone());
-            let new = on.into_iter().find(|id| !before.contains(id) && Some(id) != s.ignore.as_ref());
-            new.and_then(|id| s.games.iter().find(|g| g.id == id).cloned())
+            let before = if auto { s.open.replace(on.clone()).unwrap_or_else(|| on.clone()) } else { on.clone() };
+            let free = |id: &&String| Some(*id) != s.ignore.as_ref();
+            let new = on.iter().filter(free).find(|id| !before.contains(id)).map(|id| (id, Run::Boost));
+            let seen = on.iter().find(free).filter(|_| !quiet).map(|id| (id, Run::Quiet));
+            new.or(seen).and_then(|(id, run)| Some((s.games.iter().find(|g| g.id == *id)?.clone(), run)))
         };
-        if let Some(g) = found {
-            self.start(g, Run::Only);
+        if let Some((g, run)) = found {
+            self.start(g, run);
         }
     }
 
@@ -525,9 +599,8 @@ impl Engine {
         if o.effects {
             s.animations_before = Some(win::animations_enabled());
             s.save();
-            win::set_animations(false);
-            let p = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-            let ok = set_dword(s, p, "EnableTransparency", 0);
+            win::set_animations(false, false);
+            let ok = set_dword(s, EFFECTS, "EnableTransparency", 0);
             win::broadcast_theme_change();
             self.report(ok, mot("Transparence et animations de Windows coupées", "Windows transparency and animations off"), mot("Effets visuels non modifiés", "Visual effects not changed"));
         }
@@ -640,9 +713,10 @@ impl Engine {
             if app.service {
                 self.pause_services(s, app);
             }
-            let main = procs.iter().find(|q| q.name.eq_ignore_ascii_case(&app.names[0]));
+            // Le premier nom ouvert : une même appli existe parfois en 64 et en 32 bits.
+            let main = app.names.iter().find_map(|n| procs.iter().find(|q| q.name.eq_ignore_ascii_case(n)));
             let path = main.and_then(|q| win::proc_path(q.pid));
-            let back = if p.options.reopen { Self::way_back(app, &procs, path.as_deref()) } else { None };
+            let back = Self::way_back(app, &procs, main.map(|q| q.name.as_str()), path.as_deref());
             todo.push((app, path, back));
         }
         // Steam et OneDrive savent se quitter proprement : on le leur demande d'abord,
@@ -663,15 +737,16 @@ impl Engine {
             match if gone { win::Closed::Yes } else { win::close_app(&app.names) } {
                 win::Closed::Yes => {
                     closed.push(fixe(&app.label).to_string());
-                    if let Some(b) = back {
-                        s.reopen.push(b);
+                    if let Some((c, window)) = back {
+                        if window || !p.options.reopen { &mut s.later } else { &mut s.reopen }.push(c);
                         s.save();
                     }
                 }
                 win::Closed::Back => self.say(Outcome::Failed, dire!("{} se relance toute seule, laissée ouverte", "{} keeps restarting itself, left open", app.label)),
                 win::Closed::Refused => {
-                    if let Some((path, args)) = back {
-                        s.asked.push((app.names.clone(), path, args));
+                    // Fermée à la main pendant la partie, elle sera proposée comme les autres.
+                    if let Some((c, _)) = back {
+                        s.later.push(c);
                         s.save();
                     }
                     if app.browser {
@@ -710,22 +785,26 @@ impl Engine {
         }
     }
 
-    /// Comment rouvrir une appli après la partie. Rien pour un navigateur ou une
-    /// appli du Microsoft Store qui tournait sans fenêtre : elle s'ouvrirait en grand.
-    fn way_back(app: &App, procs: &[win::Proc], path: Option<&str>) -> Option<(String, String)> {
+    /// Comment rouvrir une appli après la partie, et si elle avait une fenêtre. Rien pour un
+    /// navigateur ou une appli du Microsoft Store qui tournait sans fenêtre : elle s'ouvrirait
+    /// en grand.
+    fn way_back(app: &App, procs: &[win::Proc], exe: Option<&str>, path: Option<&str>) -> Option<(Closed, bool)> {
         let store = |p: &str| p.contains("\\WindowsApps\\") || p.contains("\\SystemApps\\");
-        let window = win::has_window(&app.names);
-        match path {
+        let window = win::has_window(&app.names) && !app.background;
+        let (path, args) = match path {
+            Some(_) if !window && app.browser => return None,
             Some(p) if !store(p) => {
-                (window || !app.browser).then(|| (p.to_string(), if window { app.back } else { app.quiet }.to_string()))
+                let quiet = || exe.and_then(tidy::quiet_start).unwrap_or_else(|| app.quiet.to_string());
+                (p.to_string(), if window { app.back.to_string() } else { quiet() })
             }
             // Celles du Store ne se relancent pas par leur chemin, mais par leur identifiant.
             _ if window => {
                 let id = procs.iter().filter(|q| app.owns(&q.name)).find_map(|q| win::store_app(q.pid))?;
-                Some((format!("{}{id}", win::STORE), String::new()))
+                (format!("{}{id}", win::STORE), String::new())
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some((Closed { label: fixe(&app.label).to_string(), names: app.names.clone(), path, args }, window))
     }
 
     fn slow_background(&self, s: &mut Session, game: &Game, list: &[App]) {
@@ -795,8 +874,11 @@ impl Engine {
     // ───────────── Surveillance ─────────────
 
     fn watch(&self, s: &Session, game: &Game, p: &Profile, boosted: bool, mut presence: Presence) -> Option<fps::Score> {
-        /// Un jeu qui se relance tout seul (mise à jour) ne doit pas finir le boost.
+        /// Jeu fermé : délai avant la fin du boost. Un jeu qui se relance tout seul (mise à
+        /// jour) le fait dans ses premières minutes, et ne doit pas y mettre fin.
         const GRACE: Duration = Duration::from_secs(12);
+        const GRACE_LATER: Duration = Duration::from_secs(4);
+        const FIRST_MINUTES: Duration = Duration::from_secs(180);
         /// Un boost oublié, dont le jeu ne démarre jamais, s'arrête de lui-même.
         const FORGOTTEN: Duration = Duration::from_secs(45 * 60);
         let started = Instant::now();
@@ -843,6 +925,7 @@ impl Engine {
                     own = Some((traced, win::own_cpu()));
                 }
                 last_seen = Some(Instant::now());
+                self.status.lock().unwrap().leaving = false;
                 let away = self.away(&pids, &mut was_front, &fps);
                 let mut m = Moment { secs: traced.elapsed().as_secs_f32(), memory: win::memory().used_ratio(), away, ..Default::default() };
                 traced = Instant::now();
@@ -870,12 +953,16 @@ impl Engine {
                         }
                     }
                 }
-            } else if last_seen.is_some_and(|t| t.elapsed() > GRACE) {
-                // Le délai d'attente ne compte pas comme du temps de jeu.
+            } else if let Some(gone) = last_seen.map(|t| t.elapsed()) {
                 let mut st = self.status.lock().unwrap();
-                st.since = st.since.and_then(|t| t.checked_add(GRACE));
-                break;
-            } else if last_seen.is_none() && started.elapsed() > FORGOTTEN {
+                st.leaving = true;
+                let long = st.since.is_some_and(|t| t.elapsed() > FIRST_MINUTES);
+                if gone > if long { GRACE_LATER } else { GRACE } {
+                    // Le délai d'attente ne compte pas comme du temps de jeu.
+                    st.since = st.since.and_then(|t| t.checked_add(gone));
+                    break;
+                }
+            } else if started.elapsed() > FORGOTTEN {
                 break;
             }
             // Mémoire presque pleine en jeu : on resserre les applis restées ouvertes qui ont
@@ -914,6 +1001,9 @@ impl Engine {
         }
         win::set_memory_priority(std::process::id(), NORMAL_MEMORY_PRIORITY);
         let score = fps.as_ref().and_then(|f| f.score());
+        if let Some(l) = fps.as_ref().map(|f| f.lengths()).filter(|l| !l.is_empty()) {
+            log(&format!("  durée des saccades : {l}"));
+        }
         drop(fps);
         score
     }
@@ -944,7 +1034,7 @@ impl Engine {
     /// Tient à jour l'overlay : pendant une partie, ou dès que l'appli est réduite en
     /// overlay. Sinon, il est retiré.
     fn overlay(&self, slot: &mut Option<Overlay>) {
-        let playing = self.phase() == Phase::Playing;
+        let playing = self.phase() == Phase::Playing && !self.status.lock().unwrap().leaving;
         let (on, corner, percent, limit, wanted, pids) = {
             let s = self.shared.lock().unwrap();
             let c = &s.cfg;
@@ -1077,8 +1167,10 @@ fn set_dword(s: &mut Session, path: &str, name: &str, v: u32) -> bool {
     backup(s, path, name) && user().create_subkey(path).and_then(|(k, _)| k.set_value(name, &v)).is_ok()
 }
 
+const GPUS: &str = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
+
 fn prefer_fast_gpu(s: &mut Session, exe: &str) -> bool {
-    let path = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
+    let path = GPUS;
     let old = user().open_subkey(path).and_then(|k| k.get_value::<String, _>(exe)).unwrap_or_default();
     // La même ligne contient parfois d'autres réglages d'affichage : on les garde.
     let kept: String = old.split(';').filter(|x| !x.is_empty() && !x.starts_with("GpuPreference=")).map(|x| format!("{x};")).collect();
@@ -1125,10 +1217,82 @@ fn restore_lasting(s: &Session) -> Vec<String> {
     failed
 }
 
+// ───────────────────────── Réglages gardés après la partie ─────────────────────────
+
+/// Ce que l'option « Garder » laisse en place : de quoi revenir en arrière le jour où elle est
+/// coupée. Les applis, les services, les notifications et l'alimentation reviennent toujours.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Kept {
+    registry: Vec<RegBackup>,
+    animations: Option<bool>,
+}
+
+const KEPT: &str = "garde.json";
+const EFFECTS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+/// Réglages sans gêne au quotidien. `effects` : la transparence de Windows aussi.
+fn harmless(path: &str, effects: bool) -> bool {
+    path == EFFECTS && effects || ["Software\\Microsoft\\GameBar", "System\\GameConfigStore", "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR", GPUS].contains(&path)
+}
+
+/// Sort de la session ce qui doit rester en place. L'ancienne valeur est d'abord notée à part.
+fn set_aside(s: &mut Session) {
+    let c = Config::load();
+    if !c.keep {
+        return;
+    }
+    // Le thème Transparent a besoin des effets de Windows : il ne les garde pas coupés.
+    let effects = !c.glass;
+    let mut k: Kept = load_json(KEPT).unwrap_or_default();
+    let (stay, back): (Vec<_>, Vec<_>) = s.registry.drain(..).partition(|b| harmless(&b.path, effects));
+    for b in &stay {
+        // Déjà gardé par une partie d'avant : la valeur d'origine est la première notée.
+        if !k.registry.iter().any(|x| x.path == b.path && x.name == b.name) {
+            k.registry.push(b.clone());
+        }
+    }
+    let moving = s.animations_before.filter(|_| effects);
+    if k.animations.is_none() {
+        k.animations = moving;
+    }
+    if !save_json(KEPT, &k) {
+        s.registry = stay.into_iter().chain(back).collect();
+        return;
+    }
+    if moving.is_some() {
+        s.animations_before = None;
+        win::set_animations(false, true);
+        win::broadcast_theme_change();
+    }
+    s.registry = back;
+    s.save();
+    log(&format!("  réglages gardés : {}", stay.len()));
+}
+
+/// L'option « Garder » est coupée : tout revient. Vrai si Windows a tout accepté.
+pub fn release_kept() -> bool {
+    let Some(mut k) = load_json::<Kept>(KEPT) else { return true };
+    k.registry.retain(|b| !undo(b));
+    if let Some(a) = k.animations.take() {
+        win::set_animations(a, true);
+    }
+    win::broadcast_theme_change();
+    let ok = k.registry.is_empty();
+    if ok {
+        let _ = std::fs::remove_file(data_dir().join(KEPT));
+    } else {
+        save_json(KEPT, &k);
+    }
+    log(&format!("réglages gardés : rendus{}", if ok { "" } else { " en partie" }));
+    ok
+}
+
 /// Windows s'éteint en pleine partie : il ne laisse que quelques secondes. On remet
 /// l'essentiel ; le reste repart de lui-même au prochain démarrage.
 pub fn recover_at_shutdown() {
     let Some(mut s) = Session::pending() else { return };
+    set_aside(&mut s);
     let failed = restore_lasting(&s);
     log(&format!("  extinction du PC : réglages remis {failed:?}"));
     s = Session { game: s.game, services: s.services, ..Default::default() };
@@ -1145,12 +1309,13 @@ pub fn recover_at_shutdown() {
 /// Remet tout comme avant. Renvoie ce qui n'a pas pu l'être.
 /// `live` : la session vient de tourner (on peut rouvrir les applis).
 pub fn restore(s: &mut Session, live: bool) -> Vec<String> {
+    set_aside(s);
     let mut failed = restore_lasting(s);
     if s.screens && !win::restore_screens() {
         failed.push(mot("le deuxième écran", "the second screen").into());
     }
     if let Some(a) = s.animations_before {
-        win::set_animations(a);
+        win::set_animations(a, false);
         win::broadcast_theme_change();
     }
     if s.toasts {
@@ -1169,11 +1334,9 @@ pub fn restore(s: &mut Session, live: bool) -> Vec<String> {
         win::set_memory_priority(p.pid, p.priority);
     }
     if live {
-        for (p, args) in &s.reopen {
-            win::launch(p, args);
-        }
-        for (_, p, args) in s.asked.iter().filter(|a| !win::running(&a.0)) {
-            win::launch(p, args);
+        for c in s.reopen.iter().filter(|c| c.gone()) {
+            log(&format!("  {} revient près de l'horloge", c.label));
+            win::launch_quietly(&c.path, &c.args);
         }
     }
     let _ = std::fs::remove_file(data_dir().join(SESSION));
@@ -1251,7 +1414,7 @@ pub fn diagnose() -> Vec<Advice> {
         }
     }
     let days = win::uptime().as_secs() / 86_400;
-    if days >= 4 {
+    if days >= 7 {
         add("redemarrage", dire!("Le PC n'a pas redémarré depuis {days} jours : un redémarrage aide.", "The PC has not restarted for {days} days: a restart helps."), Fix::None);
     }
     // Trop petit et figé à la main, le fichier d'échange fait planter les gros jeux.

@@ -1,5 +1,5 @@
 //! Essai complet sous console : applique, vérifie, rétablit, compare.
-use pleinregime::{apps, art, config::Config, engine::*, fps, games, history, images, laptop, limits, metrics, ram, tidy, trace, upscale, win};
+use pleinregime::{apps, art, config::Config, drivers, engine::*, fps, games, health, history, images, laptop, limits, metrics, ram, store, tidy, trace, upscale, win};
 use std::time::{Duration, Instant};
 
 fn reg(path: &str, name: &str) -> String {
@@ -37,6 +37,23 @@ fn attendre(e: &Engine, p: Phase, s: u64) -> bool {
     false
 }
 
+/// Un appareil imaginaire, pour y poser un pilote d'essai.
+fn creer(id: &str) -> bool {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+    let w = |s: &str| s.encode_utf16().chain([0, 0]).collect::<Vec<u16>>();
+    let system = windows_sys::core::GUID::from_u128(0x4d36e97d_e325_11ce_bfc1_08002be10318);
+    unsafe {
+        let set = SetupDiCreateDeviceInfoList(&system, null_mut());
+        let mut d: SP_DEVINFO_DATA = std::mem::zeroed();
+        d.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        let ids = w(id);
+        SetupDiCreateDeviceInfoW(set, w("PLEINREGIME").as_ptr(), &system, null(), null_mut(), DICD_GENERATE_ID, &mut d) != 0
+            && SetupDiSetDeviceRegistryPropertyW(set, &mut d, SPDRP_HARDWAREID, ids.as_ptr() as *const u8, ids.len() as u32 * 2) != 0
+            && SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &d) != 0
+    }
+}
+
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     if arg == "detecter" {
@@ -45,6 +62,47 @@ fn main() {
         }
         println!("mode {:?} / {} modes / diag {:?}", win::current_mode(), win::all_modes().len(), diagnose());
         println!("mémoire {:?}", win::memory());
+        return;
+    }
+    if arg == "etat" {
+        println!("appels par nom {} calculs {} ménage {}", health::call_check(), health::self_check(), health::sweep_check());
+        health::trial().iter().for_each(|l| println!("{l}"));
+        println!("{}", store::trial());
+        return;
+    }
+    // Un pilote d'essai, sans programme : version 1, version 2, puis retour à la 1.
+    if arg == "pilote" {
+        let id = "root\\pleinregime_essai";
+        let dir = std::env::args().nth(2).unwrap_or_default();
+        let put = |v: &str| {
+            let r = std::process::Command::new("pnputil").args(["/add-driver", &format!("{dir}\\{v}\\essai.inf"), "/install"]).output();
+            println!("pose {v} : {:?}", r.map(|r| (r.status.code(), String::from_utf8_lossy(&r.stdout).replace("\r\n", " | "))));
+            std::thread::sleep(Duration::from_secs(3));
+            println!("  en place : {:?}", drivers::trial(id));
+        };
+        println!("appareil créé : {}", creer(id));
+        put("v1");
+        let old = drivers::trial(id).map(|t| t.2).unwrap_or_default();
+        let before = drivers::Pulse::take();
+        put("v2");
+        println!("rien de perdu : {:?}", before.check());
+        println!("retour (Windows, réserve) : {:?}", drivers::trial_back(id, "refuse"));
+        println!("  en place : {:?}", drivers::trial(id));
+        put("v2");
+        println!("retour par la réserve, {old} : {}", drivers::trial_again(&old));
+        println!("  en place : {:?}", drivers::trial(id));
+        return;
+    }
+    if arg == "appli" {
+        // Une seule appli, la première proposée.
+        match store::upgrades().unwrap_or_default().first() {
+            Some(u) => println!("{u:?} : {:?}", store::upgrade(u)),
+            None => println!("aucune appli à mettre à jour"),
+        }
+        return;
+    }
+    if arg == "installe" {
+        println!("{}", health::trial_install());
         return;
     }
     if arg == "calculs" {
@@ -58,11 +116,13 @@ fn main() {
         println!("saccades: {} déroulé: {} mise à jour: {} rangement: {} anticheat: {} noms: {} famille: {}", fps::hitch_check(), trace::self_check(), pleinregime::update::self_check(), pleinregime::update::rangement_check(), games::guard_check(), games::names_check(), win::family_check());
         println!("pc: {:?} portable {} geste {:?} pages lues {:?}", laptop::model(), win::is_laptop(), laptop::tip(), win::pages_read());
         println!("carte: {:?} écrans: {}", metrics::card(), win::screen_count());
+        println!("état du pc: {} appels par nom: {} ménage: {}", health::self_check(), health::call_check(), health::sweep_check());
         println!("images par seconde: {:?}", fps::Fps::start(vec![1]).map(|f| f.score()));
         let mut p = metrics::Probe::new(&metrics::card());
         std::thread::sleep(Duration::from_secs(1));
         let s = p.sample(&["jeu.exe".into()], &apps::catalog(&[]));
         println!("mem {:?} cpu {:?} gpu {:?} temp {:?}", s.parts_mem, s.parts_cpu, s.parts_gpu, s.heat);
+        println!("disque {:?}", s.disk);
         println!("jeu en demande {} plus lourds {:?} barrettes {}", s.wanted, s.heaviest, ram::describe());
         println!("programmes {} fenêtres {:?}", win::usage().len(), win::windowed_programs());
         println!("écran principal seul: {} retour: {}", win::main_screen_only(), win::restore_screens());
@@ -87,6 +147,13 @@ fn main() {
         }
         return;
     }
+    if arg == "discret" {
+        // Rouvrir une appli comme après une partie : réduite, sans passer devant.
+        let cible = std::env::args().nth(2).unwrap_or_default();
+        println!("lancé {}", win::launch_quietly(&cible, &std::env::args().nth(3).unwrap_or_default()));
+        println!("au démarrage : {:?}", tidy::quiet_start("essaidemarrage.exe"));
+        return;
+    }
     if arg == "techniques" {
         for g in games::detect() {
             let f = upscale::look(&g);
@@ -101,7 +168,7 @@ fn main() {
                 println!("  {} actif={} mémoire={}", f.title, e.0, e.1);
             }
             for a in &s.startup {
-                println!("  démarrage : {} actif={} conseillé={}", a.label, a.on, a.light);
+                println!("  démarrage : {} actif={} reste={:?}", a.label, a.on, a.stays);
             }
             println!("  gardées {} changements {}", s.kept, s.changed);
         };
@@ -175,7 +242,7 @@ fn main() {
     let e = Engine::default();
     e.update(&Config::default(), &[]);
     e.observe(|| {});
-    e.start(g, if arg == "temoin" { Run::Witness } else { Run::Launch });
+    e.start(g, if arg == "temoin" { Run::Quiet } else { Run::Boost });
     println!("en jeu: {}", attendre(&e, Phase::Playing, 60));
     std::thread::sleep(Duration::from_secs(1));
     println!("PENDANT\n{}", photo().join("\n"));

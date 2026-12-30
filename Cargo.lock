@@ -1570,7 +1570,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plein-regime"
-version = "2.15.0"
+version = "3.0.0"
 dependencies = [
  "ab_glyph",
  "ed25519-compact",

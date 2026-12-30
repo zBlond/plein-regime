@@ -15,9 +15,12 @@ pub struct App {
     pub close_by_default: bool,
     /// La ralentir gênerait (appel vocal, musique).
     pub never_slow: bool,
-    /// Navigateur : souvent actif sans fenêtre. On ne le rouvre que s'il en avait une.
+    /// Navigateur : souvent actif sans fenêtre. On ne propose de le rouvrir que s'il en avait une.
     pub browser: bool,
-    /// Pour le rouvrir réduit, s'il était réduit.
+    /// Vit près de l'horloge, même quand une de ses fenêtres est ouverte : fond d'écran animé,
+    /// synchronisation de fichiers.
+    pub background: bool,
+    /// Pour la rouvrir sans fenêtre.
     pub quiet: &'static str,
     /// Pour le rouvrir comme il était, s'il avait une fenêtre.
     pub back: &'static str,
@@ -55,17 +58,17 @@ const OTHERS: &[(&str, &str, &[&str], &str)] = &[
     ("epic", "Epic Games", &["EpicGamesLauncher.exe"], "-silent"),
     ("ea", "EA app", &["EADesktop.exe"], ""),
     ("ubisoft", "Ubisoft Connect", &["upc.exe", "UbisoftConnect.exe"], ""),
-    ("battlenet", "Battle.net", &["Battle.net.exe"], ""),
-    ("gog", "GOG Galaxy", &["GalaxyClient.exe"], ""),
+    ("battlenet", "Battle.net", &["Battle.net.exe"], "--autostarted"),
+    ("gog", "GOG Galaxy", &["GalaxyClient.exe"], "/launchViaAutoStart"),
     ("overwolf", "Overwolf", &["Overwolf.exe", "OverwolfBrowser.exe", "OverwolfHelper.exe", "OverwolfHelper64.exe"], ""),
     ("curseforge", "CurseForge", &["CurseForge.exe"], ""),
-    ("spotify", "Spotify", &["Spotify.exe"], ""),
+    ("spotify", "Spotify", &["Spotify.exe"], "--autostart --minimized"),
     ("onedrive", "OneDrive", &["OneDrive.exe"], "/background"),
-    ("gdrive", "Google Drive", &["GoogleDriveFS.exe"], ""),
-    ("dropbox", "Dropbox", &["Dropbox.exe"], ""),
+    ("gdrive", "Google Drive", &["GoogleDriveFS.exe"], "--startup_mode"),
+    ("dropbox", "Dropbox", &["Dropbox.exe"], "/systemstartup"),
     ("teams", "Teams", &["ms-teams.exe", "Teams.exe"], ""),
     ("whatsapp", "WhatsApp", &["WhatsApp.exe", "WhatsApp.Root.exe"], ""),
-    ("telegram", "Telegram", &["Telegram.exe"], ""),
+    ("telegram", "Telegram", &["Telegram.exe"], "-startintray"),
     ("phone", "Mobile connecté", &["PhoneExperienceHost.exe"], ""),
     ("wallpaper", "Wallpaper Engine", &["wallpaper64.exe", "wallpaper32.exe", "wallpaperui.exe"], ""),
     ("lively", "Lively Wallpaper", &["Lively.exe", "livelywpf.exe"], ""),
@@ -87,6 +90,7 @@ pub fn catalog(custom: &[CustomApp]) -> Vec<App> {
         close_by_default: true,
         never_slow: false,
         browser: false,
+        background: false,
         quiet: "",
         back: "",
         leave: "",
@@ -109,6 +113,7 @@ pub fn catalog(custom: &[CustomApp]) -> Vec<App> {
         // La musique, et ce qui travaille peut-être encore : à l'utilisateur de le dire.
         close_by_default: !matches!(*k, "spotify" | "claude"),
         never_slow: matches!(*k, "spotify" | "discord"),
+        background: matches!(*k, "wallpaper" | "lively" | "onedrive" | "gdrive" | "dropbox"),
         quiet: q,
         leave: match *k {
             "steam" => "-shutdown",

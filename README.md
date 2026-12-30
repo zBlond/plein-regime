@@ -16,7 +16,7 @@ Plein Régime prépare un PC Windows pour un jeu, mesure ce que ça change, puis
 - **Explication** : après chaque partie, l'appli dit ce qui l'a freinée et quoi changer.
 - **Retour en arrière** : tout est remis à la fin de la partie, même après un plantage ou une extinction.
 
-Jeux reconnus tout seuls : Wuthering Waves, The Seven Deadly Sins: Origin, Valorant, Roblox, Minecraft avec TLauncher et les jeux Steam. Tu peux en ajouter d'autres.
+Jeux reconnus tout seuls : Wuthering Waves, The Seven Deadly Sins: Origin, Valorant, Roblox, Minecraft avec TLauncher et les jeux Steam. Seuls ceux qui sont installés s'affichent. Tu peux en ajouter d'autres.
 
 ## Installer
 
@@ -30,7 +30,7 @@ Il faut Windows 10 ou 11, en 64 bits.
 ## Désinstaller
 
 1. Page Windows : clique sur « Tout remettre ».
-2. Page Réglages : coupe « Démarrer avec Windows » et « Raccourci sur le Bureau ».
+2. Page Réglages : coupe « Garder les réglages après la partie », « Démarrer avec Windows » et « Raccourci sur le Bureau ».
 3. Clic droit sur l'icône près de l'horloge, puis « Quitter ».
 4. Supprime le programme et le dossier `%APPDATA%\PleinRegime` (réglages, historique et images).
 
@@ -38,8 +38,9 @@ Il faut Windows 10 ou 11, en 64 bits.
 
 | Quand | Quoi | Comment c'est remis |
 |---|---|---|
-| Pendant une partie, selon les options allumées | alimentation, mode Jeu, carte graphique choisie pour le jeu, priorités, animations, notifications, deuxième écran ; services WSearch, SysMain, DiagTrack, BITS et DoSvc en pause ; applis de fond autorisées fermées | tout seul, à la fin de la partie |
+| Pendant une partie, selon les options allumées | alimentation, mode Jeu, carte graphique choisie pour le jeu, priorités, animations, notifications, deuxième écran ; services WSearch, SysMain, DiagTrack, BITS et DoSvc en pause ; applis de fond autorisées fermées | tout seul, à la fin de la partie, sauf les applis : celles qui étaient près de l'horloge reviennent sans fenêtre, les autres se rouvrent avec « Rouvrir mes applis ». L'option « Garder les réglages après la partie », éteinte au départ, laisse le mode Jeu, la carte graphique et les effets de Windows en place |
 | Page Windows, seulement à ta demande | Copilot au démarrage, Edge en arrière-plan, recherche web du menu Démarrer, applis suggérées, statistiques envoyées à Microsoft, applis au démarrage | « Tout remettre » |
+| Page Windows, « Tout régler », après confirmation | mises à jour de Windows, pilotes proposés par Microsoft (sauf carte graphique, disque et carte mère), applis cochées (avec winget, l'outil de Microsoft), fichiers temporaires de plus d'une semaine | chaque pilote est vérifié, et l'ancien revient tout seul si un appareil, Internet, le son ou un écran ne marche plus ; bouton « Revenir en arrière » pendant un mois ; point de restauration, si la protection de Windows est active ; les fichiers supprimés ne reviennent pas |
 | Page Réglages | raccourci du Bureau, tâche planifiée de « Démarrer avec Windows » | les mêmes interrupteurs |
 
 ## Mises à jour
@@ -48,9 +49,10 @@ Il faut Windows 10 ou 11, en 64 bits.
 
 ## Ce qu'il ne fait pas
 
-- Il ne touche ni à l'antivirus, ni au pare-feu, ni aux mises à jour de Windows.
+- Il ne coupe jamais l'antivirus, le pare-feu ou les mises à jour de Windows.
+- Il ne touche ni au BIOS, ni au pilote de la carte graphique ou du disque, et ne « nettoie » pas le registre.
 - Il ne lit pas et ne modifie pas les jeux protégés par un anticheat, et n'ajoute rien dans leur dossier. Son overlay est coupé sur Valorant : tu peux l'y autoriser, à tes risques, dans les réglages.
-- Il n'envoie aucune donnée sur toi ou tes parties. Il utilise Internet pour télécharger l'image d'un jeu (Microsoft Store ou Steam) et ses propres mises à jour (GitHub). Pour un jeu d'Epic ou ajouté à la main, son nom est cherché sur Steam.
+- Il n'envoie aucune donnée sur toi ou tes parties. Il utilise Internet pour télécharger l'image d'un jeu (Microsoft Store ou Steam) et ses propres mises à jour (GitHub). La page Windows demande à Windows Update et à winget ce qui n'est pas à jour. Pour un jeu d'Epic ou ajouté à la main, son nom est cherché sur Steam.
 
 ## Vie privée
 
@@ -60,8 +62,9 @@ Elle contacte seulement ces sites, jamais pendant une partie :
 
 | Site | Pourquoi | Ce qui est envoyé |
 |---|---|---|
-| Microsoft Store et Steam | télécharger une fois l'image d'un jeu | le numéro du jeu, ou son nom s'il vient d'Epic ou a été ajouté à la main |
+| Microsoft Store et Steam | télécharger l'image d'un jeu, une fois par mois au plus | le numéro du jeu, ou son nom s'il vient d'Epic ou a été ajouté à la main |
 | GitHub | chercher et télécharger une nouvelle version | rien de plus que la demande ; se coupe avec « Mises à jour automatiques » |
+| Windows Update et winget (Microsoft) | page Windows : chercher et installer les mises à jour | la demande faite par Windows lui-même. winget télécharge chaque appli chez son éditeur |
 
 Comme tout site, ils voient ton adresse IP. Leurs règles : [Microsoft](https://privacy.microsoft.com/fr-fr/privacystatement), [Steam](https://store.steampowered.com/privacy_agreement/), [GitHub](https://docs.github.com/fr/site-policy/privacy-policies/github-general-privacy-statement).
 
