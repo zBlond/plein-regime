@@ -1,4 +1,4 @@
-# Plein Régime 3.0
+# Plein Régime 3.1
 
 Optimise le PC pendant une partie, montre ce que le jeu utilise, dit ce qui l'a freiné, puis remet tout comme avant.
 
@@ -25,8 +25,10 @@ Optimise le PC pendant une partie, montre ce que le jeu utilise, dit ce qui l'a 
 | `src/sound.rs` | sons courts fabriqués par l'appli, aucun fichier |
 | `src/tray.rs` | icône près de l'horloge et son menu |
 | `src/overlay.rs` | overlay : mesures dans un coin de l'écran, en jeu ou quand l'appli est réduite |
+| `src/frame.rs` | Minecraft : F11 agrandit la fenêtre sans bordure, pour que l'overlay se voie |
 | `src/flou.rs` | verre dépoli des fenêtres posées sur la page |
 | `src/update.rs`, `outils/publier.py` | mises à jour depuis GitHub ; signature d'une nouvelle version |
+| `src/remember.rs` | dernier écran d'accueil, montré dès l'ouverture (`ouverture.bin`) |
 | `src/langue.rs` | français ou anglais |
 | `src/win.rs` | appels Windows, sans décision : boost, verre, raccourci, écran |
 | `src/ui.rs`, `src/charts.rs`, `src/theme.rs`, `src/images.rs` | fenêtre, graphiques, thèmes Classique et Transparent, couleurs |

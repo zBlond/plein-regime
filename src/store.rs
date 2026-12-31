@@ -142,5 +142,5 @@ pub fn trial() -> String {
 
 #[cfg(feature = "demo")]
 pub fn examples() -> Vec<Upgrade> {
-    ["Mozilla Firefox (x64 fr)", "VLC media player", "Discord", "Notepad++", "7-Zip 24.09 (x64)", "OBS Studio"].map(|n| Upgrade { name: n.into(), id: n.into() }).to_vec()
+    ["Mozilla Firefox (x64 fr)", "VLC media player", "Discord", "Notepad++", "7-Zip 24.09 (x64)", "OBS Studio", "Blender", "CapCut", "Git", "GitHub CLI", "Notion", "Medal", "Audacity", "GIMP", "Python 3.13", "Microsoft Visual C++ v14 Redistributable (x64) - 14.52.37025, avec un nom vraiment trop long pour la ligne"].map(|n| Upgrade { name: n.into(), id: n.into() }).to_vec()
 }

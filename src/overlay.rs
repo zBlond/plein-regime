@@ -4,7 +4,7 @@
 //! ni ouvert ni lu : on regarde seulement s'il est au premier plan. Pendant qu'on joue, la
 //! souris passe au travers. Hors du jeu, un clic dessus rouvre l'appli.
 
-use crate::langue::mot;
+use crate::langue::{fixe, mot};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ops::RangeInclusive;
@@ -57,14 +57,14 @@ pub fn scale(h: f32, percent: u32) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Measure {
     Fps,
-    Heat,
     Memory,
     Cpu,
     Gpu,
+    Heat,
 }
 
 impl Measure {
-    pub const ALL: [Measure; 5] = [Measure::Fps, Measure::Heat, Measure::Memory, Measure::Cpu, Measure::Gpu];
+    pub const ALL: [Measure; 5] = [Measure::Fps, Measure::Memory, Measure::Cpu, Measure::Gpu, Measure::Heat];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -73,6 +73,17 @@ impl Measure {
             Measure::Memory => mot("Mémoire (RAM)", "Memory (RAM)"),
             Measure::Cpu => mot("Processeur (CPU)", "Processor (CPU)"),
             Measure::Gpu => mot("Carte graphique (GPU)", "Graphics card (GPU)"),
+        }
+    }
+
+    /// En un mot, pour résumer ce qui est choisi.
+    pub fn short(self) -> &'static str {
+        match self {
+            Measure::Fps => fixe("FPS"),
+            Measure::Heat => mot("Temp.", "Temp."),
+            Measure::Memory => fixe("RAM"),
+            Measure::Cpu => fixe("CPU"),
+            Measure::Gpu => fixe("GPU"),
         }
     }
 }
@@ -86,12 +97,25 @@ pub struct Shown {
 }
 
 /// Ce que l'overlay affiche. Une mesure absente n'a pas de place.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Reading {
     pub shown: Vec<Shown>,
     pub corner: Corner,
     pub percent: u32,
+    /// Opacité du fond, en pour cent.
+    pub opacity: u32,
+    /// Une mesure par ligne, au lieu de les mettre côte à côte.
+    pub stacked: bool,
 }
+
+impl Default for Reading {
+    fn default() -> Self {
+        Reading { shown: vec![], corner: Corner::default(), percent: 100, opacity: OPACITY, stacked: false }
+    }
+}
+
+/// Fond de départ : assez opaque pour se lire sur un ciel blanc.
+pub const OPACITY: u32 = 80;
 
 /// L'appli est réduite en overlay : il se montre partout, plus seulement dans le jeu.
 static ASKED: AtomicBool = AtomicBool::new(false);
@@ -322,7 +346,7 @@ impl<'a> Pen<'a> {
     fn width(&self, s: &str) -> f32 {
         s.chars().map(|c| self.step(c)).sum()
     }
-    fn write(&self, px: &mut Canvas, mut x: f32, base: f32, s: &str, color: [f32; 3]) {
+    fn write(&self, px: &mut Canvas, mut x: f32, base: f32, s: &str, color: [f32; 3], alpha: f32) {
         let f = self.font.as_scaled(self.scale);
         for c in s.chars() {
             let mut g = f.scaled_glyph(c);
@@ -330,7 +354,7 @@ impl<'a> Pen<'a> {
             g.position = point(x + (step - f.h_advance(g.id)) / 2.0, base);
             if let Some(o) = self.font.outline_glyph(g) {
                 let b = o.px_bounds();
-                o.draw(|gx, gy, k| px.over(b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, color, k.min(1.0)));
+                o.draw(|gx, gy, k| px.over(b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, color, k.min(1.0) * alpha));
             }
             x += step;
         }
@@ -385,15 +409,11 @@ pub fn picture(r: &Reading, k: f32, free: bool) -> Option<(Vec<u8>, i32, i32)> {
     if parts.is_empty() {
         parts.push((crate::ui::TITRE.into(), "", WHITE));
     }
-    if parts.len() == 5 {
-        // La température, la plus courte, ferme la première ligne : rien ne reste vide dessous.
-        parts.swap(1, 2);
-    }
     let (pad, gap, near) = (15.0 * k, 18.0 * k, 5.0 * k);
     let one = |p: &(String, &str, [f32; 3])| big.width(&p.0) + if p.1.is_empty() { 0.0 } else { near + small.width(p.1) };
     // Sur deux lignes, les mesures sont rangées en colonnes.
     let (row, step) = ((34.0 * k).round(), (23.0 * k).round());
-    let per = per_line(parts.len());
+    let per = if r.stacked { 1 } else { per_line(parts.len()) };
     let h = row + step * (parts.len().div_ceil(per) - 1) as f32;
     let columns: Vec<f32> = (0..per).map(|c| parts.iter().skip(c).step_by(per).map(one).fold(0.0, f32::max)).collect();
     let button = if free { row - 2.0 * k } else { 0.0 };
@@ -402,6 +422,7 @@ pub fn picture(r: &Reading, k: f32, free: bool) -> Option<(Vec<u8>, i32, i32)> {
     // Le même verre fumé que les cartes de l'appli, avec son bord clair. Assez opaque pour
     // que l'alerte se lise encore sur un ciel blanc.
     let radius = row / 2.0;
+    let solid = r.opacity.min(100) as f32 / 100.0;
     for y in 0..c.h {
         for x in 0..c.w {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -409,9 +430,10 @@ pub fn picture(r: &Reading, k: f32, free: bool) -> Option<(Vec<u8>, i32, i32)> {
             let dy = (radius - fy).max(fy - (h - radius)).max(0.0);
             let d = if dx > 0.0 && dy > 0.0 { radius - (dx * dx + dy * dy).sqrt() } else { fx.min(w - fx).min(fy).min(h - fy) };
             let inside = (d + 0.5).clamp(0.0, 1.0);
-            c.over(x, y, [13.0, 14.0, 18.0], 0.80 * inside);
+            c.over(x, y, [13.0, 14.0, 18.0], solid * inside);
             let edge = (1.0 - (d - 0.8).abs()).clamp(0.0, 1.0);
-            c.over(x, y, [255.0; 3], edge * (0.34 - 0.18 * fy / h));
+            // Sans fond, plus de bord non plus.
+            c.over(x, y, [255.0; 3], edge * (0.34 - 0.18 * fy / h) * (solid / 0.4).min(1.0));
         }
     }
     // Centré sur la hauteur des chiffres, comme on les voit.
@@ -421,10 +443,15 @@ pub fn picture(r: &Reading, k: f32, free: bool) -> Option<(Vec<u8>, i32, i32)> {
         let (line, column) = (i / per, i % per);
         let x = pad + columns[..column].iter().sum::<f32>() + gap * column as f32;
         let base = first + step * line as f32;
-        big.write(&mut c, x, base, &p.0, p.2);
-        if !p.1.is_empty() {
-            small.write(&mut c, x + big.width(&p.0) + near, base, p.1, SOFT);
+        let after = x + big.width(&p.0) + near;
+        // Un fond clair ou absent : une ombre détache les lettres du jeu.
+        let shade = (1.0 - solid / 0.7).clamp(0.0, 1.0);
+        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (1.0, 1.5)].iter().filter(|_| shade > 0.0) {
+            big.write(&mut c, x + dx * k, base + dy * k, &p.0, [0.0; 3], 0.55 * shade);
+            small.write(&mut c, after + dx * k, base + dy * k, p.1, [0.0; 3], 0.55 * shade);
         }
+        big.write(&mut c, x, base, &p.0, p.2, 1.0);
+        small.write(&mut c, after, base, p.1, std::array::from_fn(|i| SOFT[i] + (WHITE[i] - SOFT[i]) * shade), 1.0);
     }
     if free {
         // Un trait fin, puis l'icône « agrandir » au milieu de l'arrondi.

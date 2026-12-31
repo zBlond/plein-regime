@@ -113,7 +113,8 @@ fn main() {
             limits::self_check(), laptop::self_check(), tidy::self_check(), upscale::self_check(), ram::self_check(),
             art::self_check(), win::page_file_check()
         );
-        println!("saccades: {} déroulé: {} mise à jour: {} rangement: {} anticheat: {} noms: {} famille: {}", fps::hitch_check(), trace::self_check(), pleinregime::update::self_check(), pleinregime::update::rangement_check(), games::guard_check(), games::names_check(), win::family_check());
+        println!("écran gardé: {} trous des courbes: {}", pleinregime::remember::self_check(), pleinregime::charts::hole_check());
+        println!("saccades: {} lanceur: {} déroulé: {} mise à jour: {} rangement: {} anticheat: {} noms: {} famille: {}", fps::hitch_check(), fps::launcher_check(), trace::self_check(), pleinregime::update::self_check(), pleinregime::update::rangement_check(), games::guard_check(), games::names_check(), win::family_check());
         println!("pc: {:?} portable {} geste {:?} pages lues {:?}", laptop::model(), win::is_laptop(), laptop::tip(), win::pages_read());
         println!("carte: {:?} écrans: {}", metrics::card(), win::screen_count());
         println!("état du pc: {} appels par nom: {} ménage: {}", health::self_check(), health::call_check(), health::sweep_check());
@@ -128,12 +129,48 @@ fn main() {
         println!("écran principal seul: {} retour: {}", win::main_screen_only(), win::restore_screens());
         return;
     }
+    if arg == "duo" {
+        // Overlay et plein écran sans bordure ensemble, comme pendant une partie.
+        use pleinregime::overlay::{Measure, Overlay, Reading, Shown};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let pids: Vec<u32> = win::processes().iter().filter(|p| p.name.eq_ignore_ascii_case("javaw.exe")).map(|p| p.pid).collect();
+        let quoi = std::env::args().nth(2).unwrap_or_default();
+        let o = Overlay::start();
+        o.set(Reading { shown: vec![Shown { what: Measure::Memory, value: 80, alert: false }], percent: 100, opacity: 80, ..Default::default() }, &pids);
+        let f = quoi.contains('f').then(pleinregime::frame::Frame::start);
+        for i in 0..8 {
+            if let Some(f) = &f {
+                f.set(&pids);
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            unsafe {
+                let c: Vec<u16> = "PleinRegimeOverlay\0".encode_utf16().collect();
+                let w = FindWindowW(c.as_ptr(), std::ptr::null());
+                let mut r = std::mem::zeroed();
+                GetWindowRect(w, &mut r);
+                let mut pid = 0;
+                GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+                println!("{i} overlay {w:?} visible {} place {} {} {} {} devant {}", IsWindowVisible(w), r.left, r.top, r.right, r.bottom, pids.contains(&pid));
+            }
+        }
+        return;
+    }
+    if arg == "cadre" {
+        // Plein écran sans bordure, pendant tant de secondes, pour un javaw.exe déjà ouvert.
+        let f = pleinregime::frame::Frame::start();
+        f.set(&win::processes().iter().filter(|p| p.name.eq_ignore_ascii_case("javaw.exe")).map(|p| p.pid).collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_secs(std::env::args().nth(2).and_then(|n| n.parse().ok()).unwrap_or(10)));
+        drop(f);
+        std::thread::sleep(Duration::from_millis(600));
+        return;
+    }
     if arg == "compteur" {
         // L'overlay avec toutes ses mesures : bleu, vert, rouge, opacité dans compteur.bin.
         use pleinregime::overlay::{picture, Measure, Reading, Shown};
         let v: Vec<u32> = std::env::args().skip(2).filter_map(|a| a.parse().ok()).collect();
         let shown = Measure::ALL.into_iter().zip(v).map(|(what, value)| Shown { what, value, alert: what == Measure::Heat && value > 84 }).collect();
-        let (px, w, h) = picture(&Reading { shown, ..Default::default() }, 3.0, std::env::args().any(|a| a == "libre")).unwrap();
+        let opacity = std::env::args().find_map(|a| a.strip_prefix("fond=").and_then(|v| v.parse().ok())).unwrap_or(80);
+        let (px, w, h) = picture(&Reading { shown, opacity, stacked: std::env::args().any(|a| a == "colonne"), ..Default::default() }, 3.0, std::env::args().any(|a| a == "libre")).unwrap();
         std::fs::write("compteur.bin", px).unwrap();
         println!("{w}x{h}");
         return;

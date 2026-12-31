@@ -15,7 +15,6 @@ pub enum Sound {
     Toggle,
     Start,
     End,
-    Heat,
 }
 
 const RATE: f32 = 32_000.0;
@@ -53,18 +52,16 @@ fn wav(notes: &[(f32, f32, f32)]) -> Vec<u8> {
 }
 
 pub fn play(s: Sound) {
-    // L'alerte de température passe toujours : elle a son propre réglage.
-    if !ON.load(Ordering::Relaxed) && !matches!(s, Sound::Heat) {
+    if !ON.load(Ordering::Relaxed) {
         return;
     }
-    static BANK: OnceLock<[Vec<u8>; 5]> = OnceLock::new();
+    static BANK: OnceLock<[Vec<u8>; 4]> = OnceLock::new();
     let bank = BANK.get_or_init(|| {
         [
             wav(&[(1250.0, 0.060, 0.36)]),
             wav(&[(940.0, 0.045, 0.30), (1330.0, 0.060, 0.32)]),
             wav(&[(523.0, 0.09, 0.24), (784.0, 0.18, 0.24)]),
             wav(&[(784.0, 0.09, 0.22), (659.0, 0.09, 0.22), (523.0, 0.22, 0.22)]),
-            wav(&[(880.0, 0.16, 0.4), (660.0, 0.16, 0.4), (880.0, 0.16, 0.4), (660.0, 0.3, 0.4)]),
         ]
     });
     let i = s as usize;

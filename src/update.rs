@@ -6,7 +6,6 @@
 //! compte GitHub, personne ne peut faire accepter un autre programme.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use ed25519_compact::{PublicKey, Signature};
@@ -20,8 +19,6 @@ const DEPOT: &str = "https://github.com/zBlond/plein-regime/releases";
 /// Le même dépôt par son numéro, qui ne change pas si le compte ou le dépôt change de nom.
 const NUMERO: &str = "https://api.github.com/repositories/1510323360";
 const CLE: &str = "661e1e0af77933419db67dfe21c94bf1ad23adf3cc2996f037508d82a544de65";
-/// Suit le réglage « Mises à jour automatiques ».
-pub static ON: AtomicBool = AtomicBool::new(true);
 /// Au-delà, ce n'est pas notre programme.
 const MAX: usize = 60 << 20;
 

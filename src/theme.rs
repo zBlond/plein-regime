@@ -584,22 +584,68 @@ pub fn texte_court(ui: &mut Ui, s: &str, f: FontId, c: Color32) {
     ui.add(Label::new(RichText::new(s).font(f).color(c)).truncate());
 }
 
+/// Trois épaisseurs, pas une de plus. La ligne de titre et les boutons.
+pub const BOUTON_H: f32 = 34.0;
+/// Ce qui se règle dans une carte, et ce qui est plus discret : listes, choix, barres à régler,
+/// pastilles, petit bouton au bout d'une ligne.
+pub const MENU_H: f32 = 28.0;
+/// Largeur d'une liste ou d'une barre à régler.
+pub const LISTE_L: f32 = 206.0;
+pub const LISTE: Vec2 = vec2(LISTE_L, MENU_H);
+/// L'action de la page, et la barre des onglets.
+pub const GRAND_H: f32 = 44.0;
+
 /// Hauteur de la ligne de titre. La même partout : d'une carte à l'autre, les titres sont
 /// alignés, et les boutons à droite aussi.
-pub const TITRE_H: f32 = 32.0;
+pub const TITRE_H: f32 = BOUTON_H;
 
 /// Le titre seul. Une icône devant chaque titre n'apprend rien et charge la page.
 pub fn titre_carte(ui: &mut Ui, s: &str) {
     entete(ui, s, |_| ());
 }
 
-/// Ligne de titre avec un élément à droite : le titre se raccourcit au besoin.
-pub fn entete<R>(ui: &mut Ui, s: &str, droite: impl FnOnce(&mut Ui) -> R) -> R {
-    entete_ou(ui, s, s, droite)
+/// Écarts d'une carte de réglages, les mêmes partout : l'œil voit toujours une vingtaine de
+/// points entre deux réglages, qu'ils soient des interrupteurs, des listes ou des barres.
+pub const ENTRE: f32 = 20.0;
+/// Ligne d'un interrupteur, et le vide au-dessus et au-dessous de sa piste.
+pub const LIGNE_H: f32 = 40.0;
+const VIDE: f32 = (LIGNE_H - 22.0) / 2.0;
+/// Nom d'un réglage, puis l'écart jusqu'à ce qui le règle.
+const NOM_H: f32 = 20.0;
+const NOM_BAS: f32 = 8.0;
+/// Deux réglages l'un sous l'autre, du haut du premier au bas du second, sans le premier nom.
+pub const DEUX_H: f32 = 2.0 * MENU_H + ENTRE + NOM_H + NOM_BAS;
+
+/// Titre d'une carte de réglages. Dessous, plus aucun écart automatique : voir `nommer`,
+/// `ENTRE` et `vide`.
+pub fn entete_reglages<R>(ui: &mut Ui, s: &str, droite: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let r = entete(ui, s, droite);
+    ui.add_space(ENTRE - VIDE);
+    r
 }
 
-/// `court` : le titre à la place de `s`, s'il ne tient pas à côté des boutons.
-pub fn entete_ou<R>(ui: &mut Ui, s: &str, court: &str, droite: impl FnOnce(&mut Ui) -> R) -> R {
+/// Le vide d'un interrupteur : à ajouter quand autre chose le remplace, ou à retirer d'un écart.
+pub fn vide(ui: &mut Ui) {
+    ui.add_space(VIDE);
+}
+
+/// Entre une ligne d'interrupteur et un réglage qui a un nom.
+pub fn ecart_sous_ligne(ui: &mut Ui) {
+    ui.add_space(ENTRE - VIDE);
+}
+
+/// Nom d'un réglage, posé au-dessus de lui.
+pub fn nommer(ui: &mut Ui, s: &str) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let g = ui.painter().layout_no_wrap(s.into(), moyen(TEXTE), BLANC);
+    let (r, _) = ui.allocate_exact_size(vec2(g.size().x, NOM_H), Sense::hover());
+    ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, BLANC);
+    ui.add_space(NOM_BAS);
+}
+
+/// Ligne de titre avec un élément à droite : le titre se raccourcit au besoin.
+pub fn entete<R>(ui: &mut Ui, s: &str, droite: impl FnOnce(&mut Ui) -> R) -> R {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), TITRE_H), Sense::hover());
     // Un bouton arrondi va un peu plus près du bord que le texte : à l'œil, ils s'alignent.
     let large = Rect::from_min_max(r.min, pos2(r.right() + 4.0, r.bottom()));
@@ -608,8 +654,7 @@ pub fn entete_ou<R>(ui: &mut Ui, s: &str, court: &str, droite: impl FnOnce(&mut 
     let fin = if d.min_rect().width() > 1.0 { d.min_rect().left() - 12.0 } else { r.right() };
     let g = Rect::from_min_max(r.min, pos2(fin.max(r.left() + 60.0), r.bottom()));
     let mut a = ui.new_child(UiBuilder::new().max_rect(g).layout(Layout::left_to_right(Align::Center)));
-    let tient = a.painter().layout_no_wrap(s.into(), fort(SECTION), BLANC).size().x <= g.width();
-    a.add(Label::new(RichText::new(if tient { s } else { court }).font(fort(SECTION)).color(BLANC)).truncate());
+    a.add(Label::new(RichText::new(s).font(fort(SECTION)).color(BLANC)).truncate());
     out
 }
 
@@ -660,7 +705,7 @@ const LISERE_FUME: [f32; 3] = [0.0, 48.0, 86.0];
 /// Bouton arrondi avec icône facultative, en léger relief : la lumière vient d'en haut.
 /// Au survol il s'éclaire un peu ; au clic il s'enfonce d'un pixel et perd son ombre.
 pub fn bouton(ui: &mut Ui, ico: &str, libelle: &str, genre: Genre, haut: f32, actif: bool) -> Response {
-    let taille = if haut < 30.0 { PETIT } else { TEXTE };
+    let taille = if haut < BOUTON_H { PETIT } else if haut > BOUTON_H { SECTION } else { TEXTE };
     let g = ui.painter().layout_no_wrap(libelle.into(), fort(taille), Color32::PLACEHOLDER);
     let gi = (!ico.is_empty()).then(|| ui.painter().layout_no_wrap(ico.into(), picto(taille + 2.0), Color32::PLACEHOLDER));
     let gap = if libelle.is_empty() || gi.is_none() { 0.0 } else { 8.0 };
@@ -803,7 +848,7 @@ pub struct Ligne<'a> {
 pub fn interrupteur(ui: &mut Ui, on: &mut bool, l: Ligne) -> bool {
     let actif = !l.hors;
     let deux = !l.note.is_empty();
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), if deux { 50.0 } else { 40.0 }), if actif { Sense::click() } else { Sense::hover() });
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), if deux { 50.0 } else { LIGNE_H }), if actif { Sense::click() } else { Sense::hover() });
     let vu = *on && actif;
     let t = ui.ctx().animate_bool_with_time(r.id.with("on"), vu, 0.18);
     let accent = charte(ui.ctx()).accent;
@@ -852,7 +897,7 @@ pub fn boutons_fenetre(ui: &mut Ui, agrandie: bool) -> Option<usize> {
     use crate::ico;
     use crate::langue::mot;
     const L: f32 = 36.0;
-    const H: f32 = 34.0;
+    const H: f32 = BOUTON_H;
     let (r, _) = ui.allocate_exact_size(vec2(3.0 * L + 6.0, H), Sense::hover());
     let b = relief(ui.painter(), r, blanc(24), 3.0, false);
     let mut out = None;
@@ -879,7 +924,7 @@ pub fn boutons_fenetre(ui: &mut Ui, agrandie: bool) -> Option<usize> {
 
 /// Choix qu'on garde ou non, dans une série : verre teinté avec une coche s'il est gardé.
 pub fn etiquette(ui: &mut Ui, nom: &str, precision: &str, on: bool) -> bool {
-    const H: f32 = 32.0;
+    const H: f32 = BOUTON_H;
     let g = ui.painter().layout_no_wrap(nom.into(), fort(TEXTE), Color32::PLACEHOLDER);
     let d = ui.painter().layout_no_wrap(precision.into(), corps(TEXTE), Color32::PLACEHOLDER);
     let plus = if precision.is_empty() { 0.0 } else { d.size().x + 7.0 };
@@ -907,12 +952,13 @@ pub fn etiquette(ui: &mut Ui, nom: &str, precision: &str, on: bool) -> bool {
 /// Coin de l'écran à choisir : un petit écran et une place par coin. Un clic n'importe où
 /// dans un quart choisit le sien. `noms` : en haut à gauche, en haut à droite, puis en bas.
 pub fn coins(ui: &mut Ui, actuel: usize, noms: [&str; 4]) -> Option<usize> {
-    const ECRAN: Vec2 = vec2(138.0, 80.0);
-    const PLACE: Vec2 = vec2(38.0, 13.0);
-    const BORD: f32 = 8.0;
+    // Aussi haut que deux réglages : son bas et le leur sont sur la même ligne.
+    const ECRAN: Vec2 = vec2(LISTE_L, DEUX_H);
+    const PLACE: Vec2 = vec2(58.0, 19.0);
+    const BORD: f32 = 11.0;
     let (e, _) = ui.allocate_exact_size(ECRAN, Sense::hover());
     // L'écran est plat : seules ses places se cliquent, elles seules ressortent.
-    ui.painter().rect(e, CornerRadius::same(11), Color32::from_black_alpha(66), Stroke::new(1.0_f32, blanc(44)), StrokeKind::Inside);
+    ui.painter().rect(e, CornerRadius::same(14), Color32::from_black_alpha(66), Stroke::new(1.0_f32, blanc(44)), StrokeKind::Inside);
     let mut out = None;
     for (i, nom) in noms.into_iter().enumerate() {
         let (d, b) = ((i % 2) as f32, (i / 2) as f32);
@@ -923,13 +969,13 @@ pub fn coins(ui: &mut Ui, actuel: usize, noms: [&str; 4]) -> Option<usize> {
         let libre = ECRAN - PLACE - Vec2::splat(2.0 * BORD);
         let place = Rect::from_min_size(e.min + Vec2::splat(BORD) + vec2(d, b) * libre, PLACE);
         let p = ui.painter();
-        let c = choix(p, place, [t, h], 1.6, r.is_pointer_button_down_on());
+        let c = choix(p, place, [t, h], 2.0, r.is_pointer_button_down_on());
         // Choisie, la place devient un petit overlay : trois mesures côte à côte.
         for k in -1..=1 {
-            let trait_ = Rect::from_center_size(c.center() + vec2(9.0 * k as f32, 0.0), vec2(6.0, 2.5));
+            let trait_ = Rect::from_center_size(c.center() + vec2(14.0 * k as f32, 0.0), vec2(9.0, 3.5));
             p.rect_filled(trait_, CornerRadius::same(1), BLANC.gamma_multiply(t));
         }
-        focus(ui, &r, 11);
+        focus(ui, &r, 14);
         r.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, i == actuel, nom));
         if main_sur(r, true).clicked() && i != actuel {
             sound::play(Sound::Click);
@@ -942,15 +988,15 @@ pub fn coins(ui: &mut Ui, actuel: usize, noms: [&str; 4]) -> Option<usize> {
 /// Pourcentage à régler en glissant : une barre de verre qui se remplit, et sa prise au bout.
 /// Un clic sur la barre y va tout droit, les flèches avancent d'un pas. Le nombre reste fixe.
 pub fn glissiere(ui: &mut Ui, nom: &str, valeur: u32, bornes: std::ops::RangeInclusive<u32>, pas: u32) -> Option<u32> {
-    const BARRE: Vec2 = vec2(220.0, 24.0);
+    const BARRE: Vec2 = vec2(LISTE_L, MENU_H);
     /// Longueur de la partie remplie, tout à gauche.
-    const DEBUT: f32 = 18.0;
+    const DEBUT: f32 = 22.0;
     /// De la prise au bout de la partie remplie.
-    const PRISE: f32 = 7.0;
+    const PRISE: f32 = 9.0;
     /// Du nombre au bout de la barre.
     const NOMBRE: f32 = 20.0;
     let (min, max) = (*bornes.start(), *bornes.end());
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width().min(BARRE.x), 30.0), Sense::click_and_drag());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width().min(BARRE.x), BARRE.y), Sense::click_and_drag());
     let barre = relief(ui.painter(), Rect::from_center_size(rect.center(), vec2(rect.width(), BARRE.y)), blanc(24), 2.5, false);
     let m = marge(ui.ctx(), 3.0);
     let course = barre.width() - 2.0 * m - DEBUT;
@@ -983,7 +1029,7 @@ pub fn glissiere(ui: &mut Ui, nom: &str, valeur: u32, bornes: std::ops::RangeInc
     // La prise s'efface en passant derrière le nombre.
     let prise = pos2(plein.right() - PRISE, plein.center().y);
     let vue = ((x - prise.x).max(prise.x - barre.right() + NOMBRE) / 6.0 - 0.5).clamp(0.0, 1.0);
-    p.rect_filled(Rect::from_center_size(prise, vec2(3.0, 10.0)), CornerRadius::same(2), IVOIRE.gamma_multiply(vue));
+    p.rect_filled(Rect::from_center_size(prise, vec2(3.0, 12.0)), CornerRadius::same(2), IVOIRE.gamma_multiply(vue));
     focus(ui, &r, 15);
     r.widget_info(|| WidgetInfo::slider(true, v as f64, nom));
     let r = main_sur(r, true);
@@ -991,6 +1037,135 @@ pub fn glissiere(ui: &mut Ui, nom: &str, valeur: u32, bornes: std::ops::RangeInc
         sound::play(Sound::Click);
     }
     (v != valeur).then_some(v)
+}
+
+/// Une liste est-elle ouverte ? Échap la ferme alors, elle, et pas la fenêtre dessous.
+pub fn liste_ouverte(ctx: &Context) -> bool {
+    let vue = ctx.data(|d| d.get_temp::<u64>(Id::new("liste ouverte")));
+    vue.is_some_and(|n| n + 1 >= ctx.cumulative_pass_nr())
+}
+
+/// Combien de lignes d'une liste peuvent être cochées.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Coche<'a> {
+    /// Une seule : en choisir une ferme la liste.
+    Une,
+    /// Autant qu'on veut, au moins une.
+    Plusieurs,
+    /// Autant qu'on veut, même aucune. Une première ligne, de ce nom, coche ou décoche tout.
+    Toutes(&'a str),
+}
+
+/// Choix dans une liste qui s'ouvre : un bouton résume ce qui est coché, les lignes viennent
+/// dessous. Elle défile au-delà de sept lignes. Renvoie vrai si un choix a changé.
+///
+/// Même taille pour toutes celles d'une page : `LISTE`, celle de la barre à régler. Dans une
+/// ligne de titre, la hauteur des boutons d'à côté.
+pub fn deroulant(ui: &mut Ui, nom: &str, resume: &str, taille: Vec2, sorte: Coche, noms: &[&str], on: &mut [bool]) -> bool {
+    const LIGNE: f32 = 36.0;
+    const BORD: f32 = 6.0;
+    let ctx = ui.ctx().clone();
+    let id = ui.id().with(("liste", nom));
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width().min(taille.x), taille.y), Sense::click());
+    let ouverte = ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let h = survol(ui, &r);
+    let t = ctx.animate_bool_with_time(id.with("ouverte"), ouverte, 0.15);
+    let court = |p: &Painter, s: &str, f: FontId, c: Color32, l: f32| {
+        let mut job = text::LayoutJob::simple_singleline(s.into(), f, c);
+        job.wrap = text::TextWrapping::truncate_at_width(l);
+        p.layout_job(job)
+    };
+    let p = ui.painter();
+    let b = relief(p, rect, mix(blanc(24), blanc(42), h), 3.5, r.is_pointer_button_down_on());
+    mot(p, b.left() + 15.0, b.center().y, court(p, resume, fort(TEXTE), BLANC, b.width() - 52.0), fort(TEXTE), BLANC);
+    // La flèche se retourne quand la liste est ouverte.
+    let (c, y) = (pos2(b.right() - 19.0, b.center().y), 2.5 - 5.0 * t);
+    p.line(vec![c + vec2(-5.0, -y), c + vec2(0.0, y), c + vec2(5.0, -y)], Stroke::new(1.8_f32, BLANC));
+    focus(ui, &r, 17);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, true, nom));
+    if main_sur(r, true).clicked() {
+        sound::play(Sound::Click);
+        ctx.data_mut(|d| d.insert_temp(id, !ouverte));
+        ctx.request_repaint();
+        return false;
+    }
+    if !ouverte {
+        return false;
+    }
+    // Lu avant : la mémoire d'egui est verrouillée le temps d'y écrire.
+    let image = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::new("liste ouverte"), image));
+    let ecran = ctx.screen_rect();
+    let nb = noms.len() + matches!(sorte, Coche::Toutes(_)) as usize;
+    let vues = if nb > 8 { 7.5 } else { nb as f32 };
+    // Exactement la largeur du bouton.
+    let taille = vec2(rect.width(), 2.0 * BORD + LIGNE * vues);
+    // Sous le bouton ; au-dessus s'il n'y a pas la place.
+    let bas = rect.bottom() + 6.0;
+    let y = if bas + taille.y > ecran.bottom() - 8.0 { (rect.top() - 6.0 - taille.y).max(8.0) } else { bas };
+    let cadre = Rect::from_min_size(pos2(rect.left().min(ecran.right() - 8.0 - taille.x), y), taille);
+    let mut fermer = ctx.input(|i| i.key_pressed(Key::Escape) || !i.focused);
+    let (mut change, mut choisie) = (false, false);
+    Area::new(id.with("cadre")).order(Order::Foreground).fixed_pos(Pos2::ZERO).show(&ctx, |ui| {
+        let dehors = ui.allocate_rect(ecran, Sense::click());
+        if (dehors.clicked() || dehors.secondary_clicked()) && !dehors.interact_pointer_pos().is_some_and(|p| cadre.contains(p)) {
+            fermer = true;
+        }
+        panneau(ui, cadre, 14, 0.62);
+        let accent = charte(ui.ctx()).accent;
+        let seule = sorte == Coche::Plusieurs && on.iter().filter(|x| **x).count() == 1;
+        let mut c = ui.new_child(UiBuilder::new().max_rect(cadre.shrink(BORD)).layout(Layout::top_down(Align::Min)));
+        ScrollArea::vertical().id_salt(id.with("lignes")).max_height(LIGNE * vues).auto_shrink([false, false]).show(&mut c, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if nb as f32 > vues {
+                // La barre de défilement a sa place, à droite des lignes.
+                ui.set_max_width(ui.available_width() - 14.0);
+            }
+            let mut ligne = |ui: &mut Ui, i: usize, nom: &str, on: bool| {
+                let libre = !(seule && on);
+                let (l, x) = ui.allocate_exact_size(vec2(ui.available_width(), LIGNE), if libre { Sense::click() } else { Sense::hover() });
+                let l = l.shrink2(vec2(0.0, 1.0));
+                let h = if libre { survol(ui, &x) } else { 0.0 };
+                let t = ui.ctx().animate_bool_with_time(id.with(("coche", i)), on, 0.18);
+                let p = ui.painter();
+                if h > 0.01 {
+                    relief(p, l, blanc((38.0 * h) as u8), 2.0 * h, false);
+                }
+                let case = Rect::from_center_size(pos2(l.left() + 20.0, l.center().y), Vec2::splat(20.0));
+                let case = if libre { choix(p, case, [t, h], 2.0, x.is_pointer_button_down_on()) } else { plat(p, case, teinte(&charte(p.ctx()), 0.0)) };
+                icone(p, case.center().x - 6.0, case.center().y, crate::ico::CHECK, 12.0, sur_teinte(accent).gamma_multiply(t));
+                let couleur = if libre { BLANC } else { discret() };
+                mot(p, l.left() + 40.0, l.center().y, court(p, nom, moyen(TEXTE), couleur, l.width() - 46.0), moyen(TEXTE), couleur);
+                focus(ui, &x, 17);
+                x.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, libre, on, nom));
+                let clic = main_sur(x, libre).clicked() && libre;
+                if clic {
+                    sound::play(Sound::Toggle);
+                    change = true;
+                }
+                clic
+            };
+            if let Coche::Toutes(nom) = sorte {
+                let plein = on.iter().all(|x| *x);
+                if ligne(ui, noms.len(), nom, plein) {
+                    on.fill(!plein);
+                }
+            }
+            for (i, nom) in noms.iter().enumerate() {
+                if ligne(ui, i, nom, on[i]) {
+                    if sorte == Coche::Une {
+                        on.fill(false);
+                        choisie = true;
+                    }
+                    on[i] = !on[i];
+                }
+            }
+        });
+    });
+    if fermer || choisie {
+        ctx.data_mut(|d| d.insert_temp(id, false));
+    }
+    change
 }
 
 /// Couleur à choisir : une petite bille. Celle qui est choisie a un anneau.
@@ -1029,7 +1204,7 @@ pub fn choix_ligne(ui: &mut Ui, nom: &str, precision: &str) -> bool {
 
 /// Appli ouverte. Croix : elle sera fermée. Plus : un clic l'ajoute. Coche : elle reste.
 pub fn pastille(ui: &mut Ui, id: &str, nom: &str, info: &str, ferme: bool, actif: bool) -> bool {
-    const H: f32 = 28.0;
+    const H: f32 = MENU_H;
     let a = ui.painter().layout_no_wrap(nom.into(), moyen(PETIT), Color32::PLACEHOLDER);
     let b = ui.painter().layout_no_wrap(info.into(), corps(PETIT), Color32::PLACEHOLDER);
     let (rect, _) = ui.allocate_exact_size(vec2(a.size().x + b.size().x + if info.is_empty() { 37.0 } else { 43.0 }, H), Sense::hover());

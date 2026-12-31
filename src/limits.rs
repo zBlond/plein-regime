@@ -153,18 +153,18 @@ fn strained(mean: f32, wanted: u64, total: u64, trace: Option<&Trace>) -> bool {
 fn memory_story(mean: f32, disk: bool, wanted: u64, total: u64, trace: Option<&Trace>) -> String {
     let pc = mean * 100.0;
     let mut why = if disk {
-        dire!("Ta mémoire était pleine à {pc:.0} % : Windows relisait le disque en pleine partie, d'où les saccades.", "Your memory was {pc:.0} % full: Windows was reading the disk during the session, hence the stutter.")
+        dire!("RAM pleine à {pc:.0} % : c'est la cause des saccades.", "RAM {pc:.0} % full: that caused the stutter.")
     } else {
         dire!("Ta mémoire était pleine à {pc:.0} %.", "Your memory was {pc:.0} % full.")
     };
     // Ce que le jeu réserve peut dépasser la mémoire du PC : on dit alors où ça va.
     if wanted > total {
-        why += &dire!(" Le jeu en réserve {}, plus que les {} du PC : le reste va sur le disque, bien plus lent.", " The game reserves {}, more than the {} in the PC: the rest goes to the disk, much slower.", gb(wanted), gb(total));
+        why += &dire!(" Le jeu en réserve {}, le PC en a {}.", " The game reserves {}, the PC has {}.", gb(wanted), gb(total));
     } else if wanted > total / 2 {
         why += &dire!(" Le jeu en réserve {} sur les {} du PC.", " The game reserves {} of the {} in the PC.", gb(wanted), gb(total));
     }
     if let Some((full, calm)) = trace.and_then(|t| t.choked()) {
-        why += &dire!(" Au-dessus de 95 %, tu avais {full:.0} saccades par minute, contre {calm:.0} en dessous de 90 %.", " Above 95 %, you had {full:.0} stutters per minute, against {calm:.0} below 90 %.");
+        why += &dire!(" Au-dessus de 95 % : {full:.0} saccades par minute, contre {calm:.0} sous 90 %.", " Above 95 %: {full:.0} stutters per minute, against {calm:.0} below 90 %.");
     }
     why
 }
@@ -264,7 +264,7 @@ impl Tally {
             return say(
                 Cause::Heat,
                 dire!("La carte graphique a ralenti à cause de la chaleur{t}.", "The graphics card slowed down because of heat{t}."),
-                mot("Surélève le PC, dégage ses aérations et limite le jeu à 60 images par seconde.", "Raise the PC, clear its vents and limit the game to 60 frames per second.").into(),
+                mot("Surélève le PC, dégage ses aérations, limite le jeu à 60 images/s.", "Raise the PC, clear its vents, cap the game at 60 fps.").into(),
             );
         }
 
@@ -277,7 +277,7 @@ impl Tally {
             let kept = heavy.filter(|h| !f.stuck.is_empty() && h.0 == f.stuck);
             let first = heavy.map(|(n, m)| {
                 if kept.is_some() {
-                    dire!("{n} posait une question et est resté ouvert : {} perdus.", "{n} was asking a question and stayed open: {} lost.", gb(m))
+                    dire!("{n} est resté ouvert : {} perdus.", "{n} stayed open: {} lost.", gb(m))
                 } else {
                     dire!("Ferme {n} avant de jouer : {} repris.", "Close {n} before playing: {} back.", gb(m))
                 }
@@ -308,14 +308,14 @@ impl Tally {
             let more = f.hz as f32 > c + 10.0;
             return say(
                 Cause::Cap,
-                dire!("Rien ne l'a freinée : le jeu tient son plafond de {c:.0} images par seconde.", "Nothing held it back: the game holds its cap of {c:.0} frames per second."),
-                if more { dire!("Ton écran monte à {} Hz : augmente la limite d'images dans le jeu.", "Your screen goes up to {} Hz: raise the frame limit in the game.", f.hz) } else { mot("Rien à changer.", "Nothing to change.").into() },
+                dire!("Aucun frein : le jeu tient ses {c:.0} images/s.", "Nothing held it back: the game keeps its {c:.0} fps."),
+                if more { dire!("Écran à {} Hz : augmente la limite d'images du jeu.", "{} Hz screen: raise the game's frame limit.", f.hz) } else { mot("Rien à changer.", "Nothing to change.").into() },
             );
         }
 
         // Même les pires moments suivent l'écran : ce qui freine ne se voit pas.
         let smooth = f.fps.is_some_and(|s| f.hz >= 50 && s.low >= f.hz as f32 * 0.95);
-        let nothing = || dire!("Rien à changer : même tes pires moments suivent les {} Hz de ton écran.", "Nothing to change: even your worst moments keep up with your {} Hz screen.", f.hz);
+        let nothing = || dire!("Rien à changer : le jeu suit les {} Hz de ton écran.", "Nothing to change: the game keeps up with your {} Hz screen.", f.hz);
         if self.graphics.share() > 0.45 {
             if let (Some(l), true) = (self.limit.mean(), self.capped.share() > 0.4) {
                 let how = laptop::tip().unwrap_or(mot("appli du constructeur", "the maker's app"));
@@ -323,7 +323,7 @@ impl Tally {
                     Some(Power::Held) => {
                         return say(
                             Cause::Watts,
-                            dire!("La carte graphique était à fond, mais bridée à {l:.0} W. Elle monte à {:.0} W sur ce PC.", "The graphics card was at full load, but limited to {l:.0} W. It goes up to {:.0} W on this PC.", f.seen.best),
+                            dire!("Carte graphique à fond, bridée à {l:.0} W au lieu de {:.0} W.", "Graphics card at full load, held at {l:.0} W instead of {:.0} W.", f.seen.best),
                             dire!("Branche le PC et passe en mode Performance : {how}.", "Plug in the PC and switch to Performance mode: {how}."),
                         );
                     }
@@ -331,8 +331,8 @@ impl Tally {
                         let u = laptop::usual_watts(f.card).unwrap_or(l);
                         return say(
                             Cause::Graphics,
-                            dire!("La carte graphique était à fond, limitée à {l:.0} W. Ce modèle monte souvent à {u:.0} W.", "The graphics card was at full load, limited to {l:.0} W. This model often goes up to {u:.0} W."),
-                            dire!("Essaie le mode Performance : {how}. S'il est déjà actif, c'est le maximum de ce PC. {}", "Try Performance mode: {how}. If it is already on, this is the most this PC can do. {}", for_graphics(f)),
+                            dire!("Carte graphique à fond, limitée à {l:.0} W. Ce modèle monte souvent à {u:.0} W.", "Graphics card at full load, limited to {l:.0} W. This model often reaches {u:.0} W."),
+                            dire!("Passe en mode Performance : {how}. {}", "Switch to Performance mode: {how}. {}", for_graphics(f)),
                         );
                     }
                     _ => {}
@@ -353,8 +353,8 @@ impl Tally {
         self.graphics.mean()?;
         say(
             Cause::Game,
-            mot("Ni la carte graphique ni le processeur n'étaient à fond.", "Neither the graphics card nor the processor was at full load.").into(),
-            mot("Rien à régler sur le PC. Regarde la limite d'images dans le jeu ; sinon, c'est le réseau ou le jeu lui-même.", "Nothing to change on the PC. Check the frame limit in the game; otherwise it is the network or the game itself.").into(),
+            mot("Ni le processeur ni la carte graphique n'étaient à fond.", "Neither the processor nor the graphics card was at full load.").into(),
+            mot("Regarde la limite d'images du jeu. Sinon, c'est le réseau ou le jeu.", "Check the game's frame limit. Otherwise, it is the network or the game.").into(),
         )
     }
 }
@@ -362,10 +362,10 @@ impl Tally {
 fn for_graphics(f: &Facts) -> &'static str {
     match f.id {
         "wuwa" if f.card.contains("RTX") => mot("Dans le jeu, mets le DLSS sur Performance.", "In the game, set DLSS to Performance."),
-        "valorant" => mot("Dans le jeu, coupe l'anticrénelage et baisse la qualité des matériaux.", "In the game, turn off anti-aliasing and lower the material quality."),
-        "roblox" => mot("Dans le jeu, passe le mode graphique en manuel et baisse-le de deux crans.", "In the game, set the graphics mode to manual and lower it by two steps."),
+        "valorant" => mot("Dans le jeu : coupe l'anticrénelage, baisse les matériaux.", "In the game: turn off anti-aliasing, lower the materials."),
+        "roblox" => mot("Dans le jeu : mode graphique en manuel, deux crans plus bas.", "In the game: graphics mode on manual, two steps lower."),
         "tlauncher" => mot("Dans le jeu, baisse la distance de rendu à 8.", "In the game, lower the render distance to 8."),
-        _ => mot("Dans le jeu, mets la mise à l'échelle (DLSS, FSR ou XeSS) sur Performance.", "In the game, set upscaling (DLSS, FSR or XeSS) to Performance."),
+        _ => mot("Dans le jeu : DLSS, FSR ou XeSS sur Performance.", "In the game: DLSS, FSR or XeSS on Performance."),
     }
 }
 
@@ -373,8 +373,8 @@ fn for_processor(f: &Facts) -> &'static str {
     match f.id {
         "valorant" => mot("Dans le jeu, active le rendu multithread.", "In the game, turn on multithreaded rendering."),
         "roblox" => mot("Ferme le navigateur : ce jeu dépend d'un seul cœur.", "Close the browser: this game depends on a single core."),
-        "tlauncher" => mot("Installe Sodium et baisse la distance de simulation à 5.", "Install Sodium and lower the simulation distance to 5."),
-        _ => mot("Dans le jeu, baisse la distance d'affichage, la foule et les ombres.", "In the game, lower the view distance, crowds and shadows."),
+        "tlauncher" => mot("Installe Sodium, mets la distance de simulation à 5.", "Install Sodium, set the simulation distance to 5."),
+        _ => mot("Dans le jeu : baisse la distance, la foule et les ombres.", "In the game: lower the distance, crowds and shadows."),
     }
 }
 
@@ -409,7 +409,7 @@ pub fn self_check() -> bool {
     let kept = t.verdict(&f).unwrap_or_default();
     f.stuck = "";
     let free = t.verdict(&f).unwrap_or_default();
-    let named = kept.browser == "Brave" && kept.todo.starts_with("Brave posait une question") && free.browser.is_empty() && free.todo.starts_with("Ferme Brave");
+    let named = kept.browser == "Brave" && kept.todo.starts_with("Brave est resté ouvert") && free.browser.is_empty() && free.todo.starts_with("Ferme Brave");
     let nv = |hot, capped, limit| Some(Reading { hot, capped, watts: Some(limit), limit: Some(limit) });
     // Une vraie partie du 25/12 : le jeu réserve 9,3 Go sur un PC de 8, mémoire à 88 %. Elle
     // avait été jugée « rien à régler ». La même, notée avant, est rejugée.

@@ -56,6 +56,9 @@ impl Check {
     fn silent(title: &'static str) -> Check {
         Check::new(title, Level::Unknown, mot("Windows n'a pas répondu.", "Windows did not answer."))
     }
+    fn offline(title: &'static str) -> Check {
+        Check::new(title, Level::Unknown, mot("Pas d'Internet : à revérifier.", "No Internet: to check again."))
+    }
     fn open(mut self, name: &'static str, target: impl Into<String>, args: &'static str) -> Check {
         self.open = Some((name, target.into(), args));
         self
@@ -85,6 +88,8 @@ impl Todo {
 pub struct Report {
     pub checks: Vec<Check>,
     pub todo: Todo,
+    /// Pas d'Internet : les mises à jour n'ont pas pu être demandées.
+    pub offline: bool,
 }
 
 const UPDATES: &str = "ms-settings:windowsupdate";
@@ -101,25 +106,28 @@ pub fn look(tried: bool) -> Report {
         return false_report(tried);
     }
     let mut todo = Todo::default();
+    // Sans Internet, Windows et winget répondent avec ce qu'ils ont gardé : une vieille réponse
+    // passerait pour celle du jour, et rien ne pourrait s'installer.
+    let offline = !internet();
     // Les deux recherches longues se font en même temps.
-    let apps = std::thread::spawn(store::upgrades);
+    let apps = (!offline).then(|| std::thread::spawn(store::upgrades));
     let (disk, temp) = disk();
     todo.temp = temp;
     let all = drivers::present();
     let faulty = all.as_ref().map(|l| names(l.iter().filter(|d| d.broken())));
-    let (updates, n, newer) = updates(all.as_deref().unwrap_or_default());
+    let (updates, n, newer) = updates(all.as_deref().unwrap_or_default(), offline);
     todo.updates = n;
     if !tried {
         todo.devices = faulty.clone().unwrap_or_default();
         todo.drivers = newer;
     }
-    let apps = apps.join().ok().flatten();
-    let app = applis(apps.as_deref(), tried);
+    let apps = apps.and_then(|a| a.join().ok().flatten());
+    let app = if offline { Check::offline(mot("Applis", "Apps")) } else { applis(apps.as_deref(), tried) };
     if !tried {
         todo.apps = apps.unwrap_or_default();
     }
     let last = wear::battery().map_or_else(restart, battery);
-    Report { checks: vec![updates, app, devices(faulty, &todo.drivers, tried), security(), disk, last], todo }
+    Report { checks: vec![updates, app, devices(faulty, &todo.drivers, tried), security(), disk, last], todo, offline }
 }
 
 /// Noms des appareils, sans doublon.
@@ -137,7 +145,7 @@ fn false_report(tried: bool) -> Report {
     let l = vec!["Contrôleur Ethernet".to_string()];
     let bad = |t, x: &str| Check::new(t, Level::Bad, x);
     let apps = store::examples();
-    let checks = vec![
+    let mut checks = vec![
         if tried { Check::new(mot("Mises à jour", "Updates"), Level::Bad, mot("Redémarre le PC pour finir la dernière.", "Restart the PC to finish the last one.")).open(see(), UPDATES, "") } else { bad(mot("Mises à jour", "Updates"), mot("2 mises à jour de Windows attendent.", "2 Windows updates are waiting.")) },
         applis(Some(&apps), tried),
         devices(Some(l.clone()), &[], tried),
@@ -145,7 +153,12 @@ fn false_report(tried: bool) -> Report {
         bad(mot("Disque", "Drive"), &dire!("{} de fichiers temporaires à supprimer.", "{} of temporary files to delete.", gb(6 << 30))),
         battery(54),
     ];
-    Report { checks, todo: if tried { Todo::default() } else { Todo { updates: 2, devices: l, drivers: vec!["Intel(R) Wi-Fi 6 AX201 160MHz".into(), "Realtek(R) Audio".into()], apps, temp: 6 << 30 } } }
+    if std::env::var("PR_RESEAU").is_ok() && !internet() {
+        checks[0] = Check::offline(checks[0].title);
+        checks[1] = Check::offline(checks[1].title);
+        return Report { checks, todo: Todo { temp: 6 << 30, ..Default::default() }, offline: true };
+    }
+    Report { checks, todo: if tried { Todo::default() } else { Todo { updates: 2, devices: l, drivers: vec!["Intel(R) Wi-Fi 6 AX201 160MHz".into(), "Realtek(R) Audio".into()], apps, temp: 6 << 30 } }, offline: false }
 }
 
 // ───────────────────────── Mises à jour ─────────────────────────
@@ -183,11 +196,14 @@ fn reboot_wanted() -> bool {
 }
 
 /// Les mises à jour de Windows, leur nombre, et les appareils qui ont un nouveau pilote.
-fn updates(all: &[Device]) -> (Check, usize, Vec<String>) {
+fn updates(all: &[Device], offline: bool) -> (Check, usize, Vec<String>) {
     let title = mot("Mises à jour", "Updates");
     let _com = Com::start();
     if reboot_wanted() {
         return (Check::new(title, Level::Bad, mot("Redémarre le PC pour finir la dernière.", "Restart the PC to finish the last one.")).open(see(), UPDATES, ""), 0, vec![]);
+    }
+    if offline {
+        return (Check::offline(title), 0, vec![]);
     }
     let Some(session) = Object::create("Microsoft.Update.Session") else { return (Check::silent(title).open(see(), UPDATES, ""), 0, vec![]) };
     let Some(l) = search(&session, false, SOFTWARE) else { return (Check::silent(title).open(see(), UPDATES, ""), 0, vec![]) };
@@ -237,6 +253,11 @@ fn offer(u: &Object) -> Offer {
 
 /// Le PC a-t-il Internet ? Windows le sait déjà : rien n'est envoyé.
 pub fn internet() -> bool {
+    // Pour les tests : Internet marche tant que ce fichier existe.
+    #[cfg(feature = "demo")]
+    if let Ok(f) = std::env::var("PR_RESEAU") {
+        return Path::new(&f).exists();
+    }
     const NETWORKS: GUID = GUID::from_u128(0xdcb00c01_570f_4a9b_8d69_199fdba5723b);
     let _com = Com::start();
     Object::of(&NETWORKS).and_then(|o| o.get("IsConnectedToInternet")?.flag()) == Some(true)
@@ -265,7 +286,7 @@ impl Done {
     pub fn say(&self) -> String {
         let mut l: Vec<String> = vec![];
         if self.offline {
-            l.push(mot("Windows n'a pas pu chercher : vérifie Internet, puis réessaie.", "Windows could not search: check your Internet connection, then try again.").into());
+            l.push(mot("Connexion impossible : vérifie Internet.", "No connection: check your Internet.").into());
         }
         match self.installed {
             0 => {}
@@ -351,6 +372,11 @@ fn work(todo: &Todo, say: impl Fn(String)) -> Done {
     for (i, a) in todo.apps.iter().enumerate() {
         say(dire!("Appli {} sur {} : {}", "App {} of {}: {}", i + 1, todo.apps.len(), a.name));
         match store::upgrade(a) {
+            // Coupé en route : ce n'est pas l'appli qui refuse.
+            Outcome::Failed if !internet() => {
+                d.offline = true;
+                break;
+            }
             Outcome::Failed => d.apps_failed.push(a.name.clone()),
             o => {
                 d.apps += 1;
@@ -556,7 +582,7 @@ fn devices(faulty: Option<Vec<String>>, newer: &[String], tried: bool) -> Check 
                 l => Check::new(title, Level::Hint, dire!("{} pilotes ont une nouvelle version.", "{} drivers have a new version.", l.len())),
             }
         }
-        [a] if tried => dire!("Rien trouvé pour « {a} » : va sur le site de sa marque.", "Nothing found for “{a}”: go to its maker's website."),
+        [a] if tried => dire!("« {a} » introuvable : va sur le site de sa marque.", "“{a}” not found: go to its maker's website."),
         [a] => dire!("« {a} » ne marche pas.", "“{a}” does not work."),
         [a, l @ ..] => dire!("« {a} » et {} de plus ne marchent pas.", "“{a}” and {} more do not work.", l.len()),
     };
@@ -636,7 +662,7 @@ fn disk() -> (Check, u64) {
     let c = if drive.is_some_and(|d| d.failing) {
         Check::new(title, Level::Bad, mot("Un disque risque la panne : copie tes fichiers ailleurs.", "A drive may fail: copy your files somewhere else."))
     } else if let Some(d) = drive.and_then(|d| d.life).filter(|l| *l <= 10) {
-        Check::new(title, Level::Hint, dire!("Un SSD arrive en fin de vie ({d} %) : pense à le remplacer.", "An SSD is near the end of its life ({d}%): plan to replace it."))
+        Check::new(title, Level::Hint, dire!("SSD en fin de vie ({d} %) : pense à le remplacer.", "SSD near the end of its life ({d}%): plan to replace it."))
     } else if temp > 0 {
         Check::new(title, Level::Bad, dire!("{} de fichiers temporaires à supprimer.", "{} of temporary files to delete.", gb(temp)))
     } else if free < 20 << 30 {

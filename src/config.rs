@@ -109,8 +109,6 @@ pub struct Config {
     pub sounds: bool,
     pub auto_boost: bool,
     pub autostart: bool,
-    /// Alerte de température de la carte graphique, en °C. Zéro : coupée.
-    pub heat_limit: u32,
     /// Fenêtre à la dernière fermeture : largeur, hauteur, en plein écran ou non.
     pub window: Option<(f32, f32, bool)>,
     /// Conseils que l'utilisateur ne veut plus voir.
@@ -126,12 +124,15 @@ pub struct Config {
     /// Autorisé aussi sur Valorant. Jamais sans que l'utilisateur l'ait demandé : son
     /// anticheat peut bloquer tout le PC.
     pub overlay_valorant: bool,
+    /// Minecraft : F11 agrandit la fenêtre sans bordure, pour que l'overlay reste visible.
+    pub borderless: bool,
     /// Son coin de l'écran, sa taille et ce qu'il montre.
     pub corner: Corner,
     pub overlay_scale: u32,
     pub shown: BTreeSet<Measure>,
-    /// Cherche les nouvelles versions sur GitHub, hors des parties.
-    pub updates: bool,
+    /// Opacité de son fond, en pour cent, et une mesure par ligne ou toutes côte à côte.
+    pub overlay_opacity: u32,
+    pub overlay_stacked: bool,
     /// Version remplacée par une mise à jour, à ranger une fois la nouvelle ouverte.
     pub previous: Option<PathBuf>,
     /// Taille de l'interface, en pour cent.
@@ -162,7 +163,6 @@ impl Default for Config {
             sounds: true,
             auto_boost: false,
             autostart: false,
-            heat_limit: 85,
             window: None,
             hidden_advice: BTreeSet::new(),
             shortcut: None,
@@ -170,10 +170,12 @@ impl Default for Config {
             tray_told: false,
             overlay: true,
             overlay_valorant: false,
+            borderless: true,
             corner: Corner::default(),
             overlay_scale: 100,
             shown: BTreeSet::from([Measure::Fps, Measure::Heat, Measure::Memory]),
-            updates: true,
+            overlay_opacity: crate::overlay::OPACITY,
+            overlay_stacked: false,
             previous: None,
             scale: 100,
             language: Langue::Fr,
@@ -204,13 +206,21 @@ impl Config {
         save_json("reglages.json", self);
     }
     pub fn profile(&self, id: &str) -> Profile {
-        self.profiles.get(id).cloned().unwrap_or_else(|| Profile {
+        let mut p = self.profiles.get(id).cloned().unwrap_or_else(|| Profile {
             options: self.options,
             resolution: self.resolution,
             flipped_apps: self.flipped_apps.clone(),
             ..Default::default()
-        })
+        });
+        // Choisie avant pour un jeu qui la règle lui-même : elle ne compte plus.
+        p.resolution = p.resolution.filter(|_| needs_resolution(id));
+        p
     }
+}
+
+/// Roblox est le seul à ne pas avoir la résolution dans ses réglages.
+pub fn needs_resolution(id: &str) -> bool {
+    id == "roblox"
 }
 
 pub fn data_dir() -> PathBuf {

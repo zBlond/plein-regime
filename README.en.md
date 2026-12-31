@@ -29,7 +29,8 @@ It needs Windows 10 or 11, 64-bit. Windows may show "Windows protected your PC",
 
 | When | What | How it is undone |
 |---|---|---|
-| During a session, for the options you keep on | power plan, Game Mode, graphics card chosen for the game, priorities, animations, notifications, second screen; the WSearch, SysMain, DiagTrack, BITS and DoSvc services are paused; allowed background apps are closed | on its own, at the end of the session, except the apps: those near the clock come back without a window, the others reopen with "Reopen my apps". |
+| During a session, for the options you keep on | power plan, Game Mode, graphics card chosen for the game, priorities, animations, notifications, second screen, screen resolution for Roblox; the WSearch, SysMain, DiagTrack, BITS and DoSvc services are paused; allowed background apps are closed | on its own, at the end of the session, except the apps: those near the clock come back without a window, the others reopen with "Reopen my apps". |
+| During a Minecraft session, if the overlay is on | F11 enlarges the game window without a border, instead of the game's own full screen, so that the overlay shows | F11 again, or on its own at the end; the "Borderless full screen (F11)" option turns it off |
 | Windows page, only on request | Copilot at startup, Edge in the background, web search in Start, suggested apps, statistics sent to Microsoft, startup apps | "Put all back" |
 | Windows page, "Fix it all", after you confirm | Windows updates, drivers offered by Microsoft (never graphics card, drive or motherboard), ticked apps (with winget, Microsoft's own tool), temporary files over a week old | each driver is checked, and the previous one comes back on its own if a device, the Internet, the sound or a screen stops working; "Go back" button for a month; restore point, if Windows protection is on; deleted files do not come back |
 | Settings page | desktop shortcut, scheduled task for "Start with Windows" | the same switches |
@@ -52,7 +53,7 @@ It contacts only these sites, never during a session:
 | Site | Why | What is sent |
 |---|---|---|
 | Microsoft Store and Steam | download the picture of a game, once a month at most | the game's number, or its name if it comes from Epic or was added by hand |
-| GitHub | look for a new version and download it | nothing beyond the request; "Automatic updates" turns it off |
+| GitHub | look for a new version and download it | nothing beyond the request |
 | Windows Update and winget (Microsoft) | Windows page: look for updates and install them | the request made by Windows itself. winget downloads each app from its publisher |
 
 Like any site, they see your IP address. Their policies: [Microsoft](https://privacy.microsoft.com/en-us/privacystatement), [Steam](https://store.steampowered.com/privacy_agreement/), [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
